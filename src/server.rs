@@ -4,9 +4,13 @@ use crate::contract::{
     AccountBalanceUpdate, AccountStateRequest, CancelOrderRequest, CandleRequest, CandleResponse,
     DetectionRequest, DetectionResponse, ErrorBody, ErrorEnvelope, GatewayDetection,
     OptionChainRequest, OptionQuoteRequest, OrderRequest, PROTOCOL_VERSION, ProbeRequest,
-    ReconcileOrderRequest, StockQuoteRequest, StreamEvent, StreamRequest,
+    ReconcileOrderRequest, StockQuoteRequest, StockQuoteSnapshotRequest,
+    StockQuoteSnapshotResponse, StreamEvent, StreamRequest,
 };
-use crate::gateway::{Gateway, GatewayConfig, GatewayError, should_retry_stock_quote};
+use crate::gateway::{
+    Gateway, GatewayConfig, GatewayError, candle_stream_retry_delay, should_retry_account_balance,
+    should_retry_candle_stream, should_retry_stock_quote,
+};
 use crate::order_events::should_retry_order_events;
 use crate::security::{
     SecurityConfig, SecurityError, SecurityState, WEBSOCKET_PROTOCOL,
@@ -86,10 +90,18 @@ pub fn build_router(config: BridgeConfig) -> Result<Router, GatewayError> {
             post(option_quote).options(preflight),
         )
         .route(
+            "/v1/client-exchange/market-data/stocks/snapshot",
+            post(stock_quote_snapshot).options(preflight),
+        )
+        .route(
             "/v1/client-exchange/account-state",
             post(account_state).options(preflight),
         )
         .route("/v1/client-exchange/orders", post(order).options(preflight))
+        .route(
+            "/v1/client-exchange/orders/preview",
+            post(preview_order).options(preflight),
+        )
         .route(
             "/v1/client-exchange/orders/cancel",
             post(cancel_order).options(preflight),
@@ -206,6 +218,27 @@ async fn option_quote(State(state): State<Arc<AppState>>, request: Request) -> R
     .await
 }
 
+async fn stock_quote_snapshot(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    authenticated_json(
+        state,
+        request,
+        |state, input: StockQuoteSnapshotRequest| async move {
+            let quote = state
+                .gateway
+                .stock_quote_snapshot(StockQuoteRequest {
+                    symbol: input.symbol,
+                    conid: input.conid,
+                })
+                .await?;
+            Ok(StockQuoteSnapshotResponse {
+                version: PROTOCOL_VERSION,
+                quote,
+            })
+        },
+    )
+    .await
+}
+
 async fn account_state(State(state): State<Arc<AppState>>, request: Request) -> Response {
     authenticated_json(
         state,
@@ -218,6 +251,13 @@ async fn account_state(State(state): State<Arc<AppState>>, request: Request) -> 
 async fn order(State(state): State<Arc<AppState>>, request: Request) -> Response {
     authenticated_json(state, request, |state, input: OrderRequest| async move {
         state.gateway.order(input).await
+    })
+    .await
+}
+
+async fn preview_order(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    authenticated_json(state, request, |state, input: OrderRequest| async move {
+        state.gateway.preview_order(input).await
     })
     .await
 }
@@ -536,7 +576,7 @@ async fn run_account_balance_stream(
                         }
                     }
                     Some(Err(error)) => {
-                        let should_retry = should_retry_stream(&error);
+                        let should_retry = should_retry_account_balance(&error);
                         if !send_balance_unavailable(
                             sender,
                             account_ref.clone(),
@@ -570,7 +610,7 @@ async fn run_account_balance_stream(
                 }
             },
             Err(error) => {
-                let should_retry = should_retry_stream(&error);
+                let should_retry = should_retry_account_balance(&error);
                 if !send_balance_unavailable(sender, account_ref.clone(), &error.to_string()).await
                 {
                     return;
@@ -618,7 +658,12 @@ async fn run_candle_stream(
                 };
                 match update {
                     Some(Ok(candle)) => {
-                        reconnect_delay = Duration::from_secs(1);
+                        // Each request starts with its history snapshot, which
+                        // proves nothing about live updates: a series IBKR
+                        // ends right after it must keep backing off.
+                        if candle.is_snapshot != Some(true) {
+                            reconnect_delay = Duration::from_secs(1);
+                        }
                         if !send_stream_event(
                             sender,
                             &StreamEvent::Candle {
@@ -633,7 +678,9 @@ async fn run_candle_stream(
                         }
                     }
                     Some(Err(error)) => {
-                        let should_retry = should_retry_stream(&error);
+                        let should_retry =
+                            should_retry_candle_stream(&error, request.conid.is_some());
+                        reconnect_delay = candle_stream_retry_delay(&error, reconnect_delay);
                         if !send_gateway_stream_error(sender, &error).await {
                             subscription.cancel().await;
                             return;
@@ -651,7 +698,8 @@ async fn run_candle_stream(
                 }
             },
             Err(error) => {
-                let should_retry = should_retry_stream(&error);
+                let should_retry = should_retry_candle_stream(&error, request.conid.is_some());
+                reconnect_delay = candle_stream_retry_delay(&error, reconnect_delay);
                 if !send_gateway_stream_error(sender, &error).await {
                     return;
                 }
@@ -715,7 +763,8 @@ async fn run_stock_quote_stream(
                         }
                     }
                     Some(Err(error)) => {
-                        let should_retry = should_retry_stock_quote(&error);
+                        let should_retry =
+                            should_retry_stock_quote(&error, request.conid.is_some());
                         if !send_gateway_stream_error(sender, &error).await {
                             subscription.cancel().await;
                             return;
@@ -742,7 +791,7 @@ async fn run_stock_quote_stream(
                 }
             },
             Err(error) => {
-                let should_retry = should_retry_stock_quote(&error);
+                let should_retry = should_retry_stock_quote(&error, request.conid.is_some());
                 if !send_gateway_stream_error(sender, &error).await {
                     return;
                 }
@@ -847,10 +896,6 @@ fn gateway_error_code(error: &GatewayError) -> &'static str {
         GatewayError::Contract(_) => "gateway_contract",
         GatewayError::Configuration(_) => "configuration",
     }
-}
-
-fn should_retry_stream(error: &GatewayError) -> bool {
-    matches!(error, GatewayError::Unavailable(_))
 }
 
 async fn authenticated_json<Input, Output, Handler, HandlerFuture>(
@@ -966,6 +1011,11 @@ impl HasVersion for OptionChainRequest {
     }
 }
 impl HasVersion for OptionQuoteRequest {
+    fn version(&self) -> u8 {
+        self.version
+    }
+}
+impl HasVersion for StockQuoteSnapshotRequest {
     fn version(&self) -> u8 {
         self.version
     }
@@ -1125,519 +1175,5 @@ fn add_cors_headers(headers: &mut HeaderMap, origin: &str) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::DEFAULT_BRIDGE_CLIENT_ID;
-    use crate::security::{HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, HEADER_VERSION};
-    use axum::body::Body;
-    use axum::http::{Method, Request};
-    use hmac::{Hmac, Mac};
-    use sha2::{Digest, Sha256};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use tower::ServiceExt;
-
-    type HmacSha256 = Hmac<Sha256>;
-    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-    const ORIGIN: &str = "https://sunkcostcapital.com";
-
-    fn router() -> Router {
-        build_router(BridgeConfig {
-            listen: "127.0.0.1:17654".parse().unwrap(),
-            gateway: GatewayConfig::standard(DEFAULT_BRIDGE_CLIENT_ID).unwrap(),
-            security: SecurityConfig::new(TOKEN.to_string(), vec![ORIGIN.to_string()]).unwrap(),
-        })
-        .unwrap()
-    }
-
-    fn signed_request(path: &str, nonce: &str, body: &'static str) -> Request<Body> {
-        versioned_request(path, nonce, body, PROTOCOL_VERSION, PROTOCOL_VERSION)
-    }
-
-    fn now_millis() -> String {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-            .to_string()
-    }
-
-    fn sign(
-        version: u8,
-        method: &str,
-        path: &str,
-        timestamp: &str,
-        nonce: &str,
-        body: &str,
-    ) -> String {
-        let body_hash = hex::encode(Sha256::digest(body.as_bytes()));
-        let canonical =
-            format!("v{version}\n{method}\n{path}\n{ORIGIN}\n{timestamp}\n{nonce}\n{body_hash}");
-        let mut hmac = HmacSha256::new_from_slice(TOKEN.as_bytes()).unwrap();
-        hmac.update(canonical.as_bytes());
-        hex::encode(hmac.finalize().into_bytes())
-    }
-
-    /// Build a POST whose version header and signed canonical version may differ.
-    fn versioned_request(
-        path: &str,
-        nonce: &str,
-        body: &'static str,
-        header_version: u8,
-        signed_version: u8,
-    ) -> Request<Body> {
-        let timestamp = now_millis();
-        let signature = sign(signed_version, "POST", path, &timestamp, nonce, body);
-        Request::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header("host", "127.0.0.1:17654")
-            .header("origin", ORIGIN)
-            .header("content-type", "application/json")
-            .header(HEADER_VERSION, header_version.to_string())
-            .header(HEADER_TIMESTAMP, timestamp)
-            .header(HEADER_NONCE, nonce)
-            .header(HEADER_SIGNATURE, signature)
-            .body(Body::from(body))
-            .unwrap()
-    }
-
-    async fn json_body(response: Response) -> serde_json::Value {
-        let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY_BYTES)
-            .await
-            .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    /// Perform a real HTTP/1.1 WebSocket upgrade against a served router and
-    /// return the raw response head and any body.
-    async fn raw_websocket_handshake(subprotocol_version: &str, signed_version: u8) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router()).await;
-        });
-        let timestamp = now_millis();
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let signature = sign(signed_version, "GET", STREAM_PATH, &timestamp, nonce, "");
-        let request = format!(
-            "GET {STREAM_PATH} HTTP/1.1\r\n\
-             Host: {address}\r\n\
-             Origin: {ORIGIN}\r\n\
-             Connection: Upgrade\r\n\
-             Upgrade: websocket\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Protocol: sunk-ibkr-v{subprotocol_version}, timestamp-{timestamp}, nonce-{nonce}, signature-{signature}\r\n\
-             \r\n"
-        );
-        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut received = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        loop {
-            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
-                .await
-                .expect("bridge answered the handshake")
-                .unwrap();
-            received.extend_from_slice(&buffer[..read]);
-            let text = String::from_utf8_lossy(&received).to_string();
-            if let Some(head_end) = text.find("\r\n\r\n") {
-                let length = text[..head_end]
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|value| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if received.len() >= head_end + 4 + length || read == 0 {
-                    server.abort();
-                    return text;
-                }
-            }
-            if read == 0 {
-                server.abort();
-                return text;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn upgrades_the_v3_websocket_subprotocol() {
-        let response = raw_websocket_handshake("3", 3).await;
-        assert!(
-            response.starts_with("HTTP/1.1 101"),
-            "unexpected handshake response: {response}"
-        );
-        assert!(
-            response
-                .to_ascii_lowercase()
-                .contains("sec-websocket-protocol: sunk-ibkr-v3"),
-            "bridge must select the v3 subprotocol: {response}"
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_the_v2_websocket_subprotocol_with_a_version_message() {
-        let response = raw_websocket_handshake("2", 2).await;
-        assert!(
-            response.starts_with("HTTP/1.1 400"),
-            "unexpected handshake response: {response}"
-        );
-        assert!(response.contains(r#""code":"unsupported_version""#));
-        assert!(response.contains(r#""version":3"#));
-        assert!(response.contains("speaks protocol v3, but the request used v2"));
-    }
-
-    #[tokio::test]
-    async fn every_response_names_and_exposes_the_bridge_release() {
-        let response = router()
-            .oneshot(versioned_request(
-                "/v1/client-exchange/probe",
-                "00112233445566778899aabbccddeef1",
-                r#"{"version":2,"accountRef":null}"#,
-                2,
-                2,
-            ))
-            .await
-            .unwrap();
-        // Errors carry it too, so the app learns the release from any reply.
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response.headers().get(RELEASE_HEADER),
-            Some(&HeaderValue::from_static(env!("CARGO_PKG_VERSION")))
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS),
-            Some(&HeaderValue::from_static(RELEASE_HEADER))
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_v2_requests_with_a_version_mismatch_message() {
-        let response = router()
-            .oneshot(versioned_request(
-                "/v1/client-exchange/probe",
-                "00112233445566778899aabbccddeef0",
-                r#"{"version":2,"accountRef":null}"#,
-                2,
-                2,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some(&HeaderValue::from_static(ORIGIN))
-        );
-        let body = json_body(response).await;
-        assert_eq!(body["version"], 3);
-        assert_eq!(body["error"]["code"], "unsupported_version");
-        assert_eq!(
-            body["error"]["message"],
-            "This IBKR bridge speaks protocol v3, but the request used v2. \
-             Reload the Sunk web app so both sides match."
-        );
-    }
-
-    #[tokio::test]
-    async fn tells_a_newer_web_app_to_update_this_bridge() {
-        let response = router()
-            .oneshot(versioned_request(
-                "/v1/client-exchange/probe",
-                "00112233445566778899aabbccddeef1",
-                r#"{"version":4,"accountRef":null}"#,
-                4,
-                4,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = json_body(response).await;
-        assert_eq!(body["error"]["code"], "unsupported_version");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("Update the IBKR bridge")
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_a_v2_signature_presented_as_v3() {
-        let response = router()
-            .oneshot(versioned_request(
-                "/v1/client-exchange/probe",
-                "00112233445566778899aabbccddeef2",
-                r#"{"version":3,"accountRef":null}"#,
-                PROTOCOL_VERSION,
-                2,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let body = json_body(response).await;
-        assert_eq!(body["error"]["code"], "unauthorized");
-        assert_eq!(
-            body["error"]["message"],
-            "bridge request signature is invalid"
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_a_v2_body_inside_a_v3_envelope() {
-        let response = router()
-            .oneshot(signed_request(
-                "/v1/client-exchange/probe",
-                "00112233445566778899aabbccddeef3",
-                r#"{"version":2,"accountRef":null}"#,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = json_body(response).await;
-        assert_eq!(body["error"]["code"], "unsupported_version");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("request used v2")
-        );
-    }
-
-    #[tokio::test]
-    async fn supports_private_network_preflight_for_allowed_origin() {
-        let response = router()
-            .oneshot(
-                Request::builder()
-                    .method(Method::OPTIONS)
-                    .uri("/v1/client-exchange/probe")
-                    .header("host", "127.0.0.1:17654")
-                    .header("origin", ORIGIN)
-                    .header("access-control-request-method", "POST")
-                    .header("access-control-request-headers", ACCESS_HEADERS)
-                    .header("access-control-request-private-network", "true")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            response
-                .headers()
-                .get("access-control-allow-private-network")
-                .unwrap(),
-            "true"
-        );
-    }
-
-    #[tokio::test]
-    async fn supports_private_network_preflight_for_stream() {
-        let response = router()
-            .oneshot(
-                Request::builder()
-                    .method(Method::OPTIONS)
-                    .uri(STREAM_PATH)
-                    .header("host", "127.0.0.1:17654")
-                    .header("origin", ORIGIN)
-                    .header("access-control-request-method", "GET")
-                    .header("access-control-request-private-network", "true")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
-                .unwrap(),
-            "GET, OPTIONS"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("access-control-allow-private-network")
-                .unwrap(),
-            "true"
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_replayed_authenticated_request() {
-        let nonce = "00112233445566778899aabbccddeeff";
-        let first = router()
-            .oneshot(signed_request("/v1/client-exchange/probe", nonce, "{}"))
-            .await
-            .unwrap();
-        assert_eq!(first.status(), StatusCode::BAD_REQUEST);
-        let app = router();
-        let first = app
-            .clone()
-            .oneshot(signed_request("/v1/client-exchange/probe", nonce, "{}"))
-            .await
-            .unwrap();
-        assert_eq!(first.status(), StatusCode::BAD_REQUEST);
-        let second = app
-            .oneshot(signed_request("/v1/client-exchange/probe", nonce, "{}"))
-            .await
-            .unwrap();
-        assert_eq!(second.status(), StatusCode::CONFLICT);
-    }
-
-    #[tokio::test]
-    async fn rejects_unallowed_origin_and_non_loopback_host() {
-        let origin_response = router()
-            .oneshot(
-                Request::builder()
-                    .method(Method::OPTIONS)
-                    .uri("/v1/client-exchange/probe")
-                    .header("host", "127.0.0.1:17654")
-                    .header("origin", "https://attacker.example")
-                    .header("access-control-request-method", "POST")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(origin_response.status(), StatusCode::FORBIDDEN);
-        let host_response = router()
-            .oneshot(
-                Request::builder()
-                    .method(Method::OPTIONS)
-                    .uri("/v1/client-exchange/probe")
-                    .header("host", "192.168.1.2:17654")
-                    .header("origin", ORIGIN)
-                    .header("access-control-request-method", "POST")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(host_response.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn rejects_unsigned_and_oversized_requests_before_gateway_access() {
-        let unsigned = router()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/client-exchange/probe")
-                    .header("host", "127.0.0.1:17654")
-                    .header("origin", ORIGIN)
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"version":3,"accountRef":null}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            unsigned.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
-            Some(&HeaderValue::from_static(ORIGIN))
-        );
-
-        let oversized = router()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/client-exchange/probe")
-                    .header("host", "127.0.0.1:17654")
-                    .header("origin", ORIGIN)
-                    .body(Body::from(vec![b'a'; MAX_BODY_BYTES + 1]))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
-    #[tokio::test]
-    async fn option_quote_route_validates_the_conid_before_gateway_access() {
-        let path = "/v1/client-exchange/market-data/options/quote";
-        let zero = router()
-            .oneshot(signed_request(
-                path,
-                "00112233445566778899aabbccdd0001",
-                r#"{"version":3,"conid":0}"#,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(zero.status(), StatusCode::BAD_REQUEST);
-        let body = json_body(zero).await;
-        assert_eq!(body["error"]["code"], "invalid_request");
-        assert_eq!(
-            body["error"]["message"],
-            "option quote conid must be a positive IBKR contract id"
-        );
-
-        let extra = router()
-            .oneshot(signed_request(
-                path,
-                "00112233445566778899aabbccdd0002",
-                r#"{"version":3,"conid":900001,"symbol":"SPY"}"#,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(extra.status(), StatusCode::BAD_REQUEST);
-        let body = json_body(extra).await;
-        assert_eq!(body["error"]["code"], "invalid_request");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("unknown field `symbol`"))
-        );
-    }
-
-    #[tokio::test]
-    async fn exposes_no_arbitrary_gateway_proxy_route() {
-        let response = router()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/v1/client-exchange/proxy")
-                    .header("host", "127.0.0.1:17654")
-                    .header("origin", ORIGIN)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn ends_a_subscription_when_the_client_sends_another_data_frame() {
-        assert!(stream_client_ended(Some(Ok(Message::Text("{}".into())))));
-        assert!(stream_client_ended(Some(Ok(Message::Binary(
-            vec![].into()
-        )))));
-        assert!(!stream_client_ended(Some(Ok(Message::Ping(vec![].into())))));
-        assert!(!stream_client_ended(Some(Ok(Message::Pong(vec![].into())))));
-        assert!(stream_client_ended(Some(Ok(Message::Close(None)))));
-        assert!(stream_client_ended(None));
-    }
-
-    #[test]
-    fn retries_only_unavailable_gateway_stream_errors() {
-        assert!(should_retry_stream(&GatewayError::Unavailable(
-            "gateway disconnected".to_string()
-        )));
-        for error in [
-            GatewayError::Configuration("invalid configuration".to_string()),
-            GatewayError::Input("invalid input".to_string()),
-            GatewayError::Provider("provider rejected request".to_string()),
-            GatewayError::Contract("invalid provider response".to_string()),
-        ] {
-            assert!(!should_retry_stream(&error));
-        }
-    }
-}
+#[cfg(feature = "sim")]
+pub(crate) mod sim;

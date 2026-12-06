@@ -22,7 +22,11 @@ paper/live order routing.
   orders. See IBKR's [installation and API configuration guide](https://www.interactivebrokers.com/campus/trading-lessons/installing-configuring-tws-for-the-api/).
 - Sunk connects only to explicit IPv4 loopback sockets. It never accepts a
   browser-selected or renderer-selected IBKR host.
-- Default discovery tries the paper socket `127.0.0.1:4002` before the live
+- The standalone browser bridge defaults to the live socket `127.0.0.1:4001`.
+  Its `--paper` flag selects only `127.0.0.1:4002`; it does not fall back between
+  modes. An explicit `--gateway-address` or `SUNK_IBKR_GATEWAY_ADDRESS` overrides
+  the mode, with the CLI address taking precedence.
+- Desktop native discovery tries the paper socket `127.0.0.1:4002` before the live
   socket `127.0.0.1:4001`. These are IB Gateway's standard ports; an advanced
   process-local override may set `SUNK_IBKR_GATEWAY_ADDRESS` to another explicit
   loopback socket.
@@ -62,20 +66,41 @@ arbitrary TWS API methods or provider addresses.
 Each process keeps one long-lived `Gateway` facade. Explicit account probes,
 account-value subscriptions, market data, and orders reuse its stateful TWS
 session, while account-independent autodetection uses a temporary client that is
-disconnected before the result is returned. Request setup is serialized so order
-events cannot race with other TWS requests; established account and candle
-subscriptions then continue on the shared provider connection. Account values
+disconnected before the result is returned. Orders and cancels are serialized
+on one operation lock, which order previews also take briefly to draw an
+order id. Probes, discovery, account-state polls, candles, option chains,
+option quotes, stock quote snapshots and subscription setup never take the
+operation lock, so a slow
+read neither waits behind an order nor delays one. Some reads queue on their
+own locks instead: discovery runs one at a time (each opens a temporary client
+with the same detection client id), option chains run one at a time (a chain
+opens up to 40 quote lines), and so do historical-candle reads and
+candle-stream setup (IBKR history pacing). A single option quote takes none of
+them, so pricing an order never waits behind a chain. Established account and
+candle subscriptions continue on the shared provider connection. Account values
 stay client-local: Electron publishes typed sidecar events and the browser bridge
 publishes typed authenticated WebSocket events. Neither sends personal account
 data to the hosted BFF.
 
 ## Connection recovery
 
-- Discovery opens a fresh bounded connection. Account probes reconnect when the
-  cached socket is no longer usable.
-- Account-value subscription setup, historical-candle, and option-chain reads
-  retry once only when the first attempt fails as unavailable. The cached
-  connection is discarded before the retry.
+- Discovery opens a fresh bounded connection. A connected shared client is
+  reused with the managed accounts it last reported, re-read at most every
+  30 seconds; a slow or failed re-read keeps the client and its last list.
+  The client is replaced when it is disconnected, when its account list
+  (fresh, or the last one after a failed re-read) lacks the requested
+  account, or after three unanswered re-reads in a row while it still
+  reports itself connected (about 60 to 90 seconds of silence). Account
+  probes add one live managed-accounts round trip (5-second bound) to that
+  lookup.
+- Account-state, account-value subscription setup, historical-candle,
+  candle-stream setup, option-chain, option-quote and stock-snapshot reads
+  retry once only
+  when the first attempt fails as unavailable and the shared client is no
+  longer connected or was replaced while the read ran; the retry's lookup
+  opens or reuses the new connection. A read that times out on a live
+  connection fails alone and never discards it, because that would end every
+  stream on the connection and fail the account-state poll in flight.
 - Native candle and option-chain reads return validated unavailable state after
   that retry is exhausted. The renderer pauses IBKR-only controls, keeps the
   rest of the terminal usable, and retries later without exposing socket
@@ -92,8 +117,11 @@ data to the hosted BFF.
   no tick at all for 60 seconds is resubscribed in place without an outage
   (see below). Provider rejections (for example a
   competing live session) and missing Gateway configuration also retry with
-  backoff. Only invalid requests and contracts IBKR cannot resolve (code 200)
-  end the stream; the next consumer that opens the quote starts a new one.
+  backoff. Only invalid requests and bare tickers IBKR cannot resolve (code
+  200) end the stream; the next consumer that opens the quote starts a new
+  one. A request with a conid names a contract IBKR reported (a held
+  position), so a failed lookup of it retries with the same backoff, as when
+  IBKR's contract service is briefly down after a Gateway restart.
   Quote setup never takes the order mutex and never resets the shared
   connection, so a slow contract lookup cannot delay an order or tear down
   other streams. IBKR's market-data mode is connection-wide, so a separate
@@ -111,7 +139,32 @@ data to the hosted BFF.
   Its backoff resets only when the stream delivers data, not on the bridge's
   `ready` acknowledgement, so a stream that fails right after `ready` keeps
   backing off.
-- Contract errors and invalid inputs are not retried.
+- Invalid inputs, and a bare ticker IBKR cannot resolve, are not retried;
+  a conid's failed lookup is (see the stock-quote and candle rules).
+- A live candle stream is an IBKR keep-up-to-date historical request. IBKR
+  ends it on any request error (pacing `162`, a failed live update `10182`)
+  while the socket stays up, and it goes silent without ending after
+  `1100`/`1101`/`1300`. The bridge and the desktop runtime therefore request
+  the series again with the stream backoff after every failure except an
+  invalid request or a bare ticker IBKR cannot resolve
+  (`should_retry_candle_stream`, the stock-quote rule: a conid's failed
+  lookup after a Gateway restart retries), treat those connectivity notices as an
+  outage, and skip an update bar that cannot be normalized. After an IBKR
+  rejection (provider or contract error) the next request waits at least 60
+  seconds
+  (`candle_stream_retry_delay`), and only a live update, never the history
+  snapshot each request starts with, resets the backoff, so a series IBKR
+  keeps refusing cannot use up the account's history pacing. The web chart
+  also watches the stream: after 75 seconds without a live candle it reads
+  IBKR history from the last real bar shown (at least the last three
+  bars, at most one history page, reloading history when the gap is
+  wider), then again once a minute while the
+  stream stays silent (IBKR paces history at about 60 requests per ten
+  minutes), backing off to about every 16 minutes while the reads find
+  nothing new (a closed market). It reloads history once when a recovered
+  bar is older than a synthetic boundary bar (the stalled bar's final values),
+  and when a restarted stream sends a snapshot after earlier candles (at most
+  once a minute), so bars closed during an outage are not lost.
 - IB Gateway keeps answering API reads from its cache after it loses its
   own connection to IBKR's servers, so a successful read does not prove the
   account is live. Each new TWS connection starts a watch on its system
@@ -189,8 +242,16 @@ a repeated order after a lost acknowledgement could create a second trade.
   ship together.
 - Stocks resolve through SMART/USD contract details. A supplied conid must
   resolve to the expected security type.
-- Options resolve from IBKR option-chain definitions, choose the nearest valid
-  expiry, and bound nearby strikes to at most 20 per side. Stock option-chain
+- Options resolve from IBKR option-chain definitions, load one expiry, and
+  bound nearby strikes to at most 20 per side. The expiry is the request's
+  `expiry` (`YYYY-MM-DD`, from 0.7.0) or else the nearest unexpired one; the
+  response's `expirations` lists every unexpired expiry, nearest first, so
+  the search ladder can offer later dates. An `expiry` the chain does not
+  list is a contract error, and a malformed one an input error raised before
+  Gateway access. Bridges before 0.7.0 refuse the field and omit
+  `expirations`; the web app sends `expiry` only to a runtime that listed
+  them. Only the news recommendation keeps a 14-day horizon; a contract the
+  trader picks from the ladder may expire any time. Stock option-chain
   discovery leaves IBKR's futures/FOP exchange parameter empty, then selects
   the returned SMART chain. Each candidate is resolved to a concrete
   listed-option contract before use. When IBKR returns no SMART chain, the read
@@ -207,11 +268,27 @@ a repeated order after a lost acknowledgement could create a second trade.
   including IBKR's delayed tick types and provider timestamps. Missing or
   malformed underlying price and contract data is rejected rather than
   invented.
-- IBKR code `10091` means part of an option quote requires another market-data
-  subscription. Any fields returned with that notice remain usable for display,
-  but the incomplete contract is non-tradable instead of failing the entire
-  chain. Delayed option quotes and quotes without a provider timestamp are also
-  non-tradable; the adapter never substitutes the local clock.
+- IBKR codes `10090` and `10091` mean part of an option quote requires another
+  market-data subscription. Any fields returned with that notice remain usable
+  for display, but the incomplete contract is non-tradable instead of failing
+  the entire chain. Only IBKR's no-live-data advisories (`10089`, `10167`),
+  delayed tick types or a delayed market-data-type report mark an option quote
+  delayed, and only when its bid and ask did not arrive as live ticks; a live
+  book with delayed greeks or volume is reported live and non-tradable. Delayed
+  option quotes and quotes without a provider timestamp are
+  also non-tradable (`canTrade` false, no price increments); the adapter never
+  substitutes the local clock.
+- A live option stream waits for top of book, volume, open interest and a
+  delta; a delayed one for top of book and a delta, from IBKR's delayed model
+  greeks. A bid or ask computation without a delta never clears one, and the
+  model's delta wins over the bid's or ask's.
+- The web app refuses delayed option quotes, except that with the opt-in
+  "Allow market orders on delayed option quotes" trading setting (Settings ›
+  Exchanges › IBKR) news call and put buttons rank the delayed chain (a last
+  trade within 30 minutes instead of the 15-second quote age), size whole
+  contracts from the delayed ask and send an uncapped IBKR market order. A buy
+  previewed on a live quote never routes to a delayed one, and put writes and
+  the chart's option ticket never use delayed quotes.
 - Stock quotes stream top-of-book bid, ask, last and previous close for one
   SMART-routed stock contract. The bridge requests IBKR's delayed-frozen
   market-data mode, so an entitled account receives live data, an account
@@ -245,25 +322,28 @@ a repeated order after a lost acknowledgement could create a second trade.
     and re-requested in the same render (a position added or closed) keeps
     running.
   - Price: the quote's price is the last trade, else the bid/ask midpoint,
-    else one side of the book. The previous close is shown but never used as
-    a price, as FD Terminal prices only from ask, last or bid.
+    else one side of the book. The previous close only feeds the header's
+    change figure and is never used as a price, as FD Terminal prices only
+    from ask, last or bid.
   - Pricing: order previews, the header and watchlist chips use the quote as
     the instrument's market price only while it is streaming, `live`, USD,
     and no older than 15 seconds in the regular US session (60 seconds
     outside it; the limit in force changes at the open and the close).
     Otherwise the instrument's market source prices them. When no other
     source has a price at all, the header, watchlist chip and order-size
-    preview fall back to the IBKR quote whatever its mode, and the header,
-    chip and ticket show its tag and age.
+    preview fall back to the IBKR quote whatever its mode, and the header
+    and chip show its tag and age. The order ticket shows no quote block of
+    its own, as for every other venue.
   - Position marks: IBKR account state has no mark price, so stock positions
     are marked at the USD quote's price whatever its mode, as FD Terminal
-    does, and each row shows the tag and age. A quote kept through an outage
-    stays struck through with its growing age. A listing quoted in another
-    currency is not converted; its row keeps the account snapshot's mark and
-    is tagged with the currency and `not marked`.
-  - Market-order warnings: the ticket warns when the quote is not `live`,
-    older than those limits, or disconnected, matching FD Terminal's
-    protected-market-order thresholds.
+    does. The row carries no quote tag in any mode, like every other venue's
+    row. The header and watchlist chips show the mode only while the quote
+    prices them (see Pricing above), so a delayed quote can mark the row
+    while the header shows another source's price. A quote kept through
+    an outage, or a row from a disconnected session, keeps its price muted,
+    with the time of that price and the reason in its tooltip. A listing
+    quoted in another currency is not converted; its mark is a dash whose
+    tooltip names the currency.
 - Historical requests are bounded to 1,000 normalized bars and use IBKR
   `TRADES` data including extended trading hours. See the official
   [historical-bar contract](https://interactivebrokers.github.io/tws-api/historical_bars.html).
@@ -290,6 +370,52 @@ The provider order:
 - does not override percentage constraints; and
 - leaves advanced-error overrides empty, so precautionary or advanced rejection
   checks are never auto-approved.
+
+### Order estimates
+
+The stock and option tickets show IBKR's own commission and margin estimate
+for the order they would send, beside its value. IBKR charges per share or
+contract and margins the whole account, so the percentage fee estimate of the
+other venues does not apply. From bridge `0.7.0` (and the desktop runtime of
+the same release, `previewIbkrOrderResult`), `POST
+/v1/client-exchange/orders/preview` takes the same body as `/orders` and
+validates its fields the same way, then sends the order IB Gateway would
+receive with IBKR's what-if flag, so IBKR checks it and answers with an
+estimate instead of working it. Nothing is placed or journaled: the
+`customerOrderId` only satisfies the order contract, the account's
+unresolved submission block neither stops nor clears it, and bracket
+children, the linked-exit grouping and price increments are not checked
+(IBKR's own check refuses an off-tick price). Open-order snapshots, account
+state, reconciliation and the order-event stream ignore what-if orders.
+
+Checks run one at a time and hold the order lock only to take an order id
+and send, so an order or cancellation never waits behind IBKR's answer. A
+check is bounded at 12 s (15 s in the desktop sidecar, 17 s in the web app);
+a check IBKR does not answer in time is a provider error, not a disconnected
+Gateway.
+
+The answer has `commission` (or `minCommission`/`maxCommission` when IBKR
+gives only a range) with `commissionCurrency`, the initial and maintenance
+margin change and resulting totals, the equity with loan after the order,
+`marginCurrency`, and IBKR's `warning` text (or its reject reason, at most
+1,000 characters). An amount IBKR left unset is `null`. IBKR's refusal of
+the check is a provider error.
+
+`~/lib/ibkr-order-preview` asks once the ticket holds still for half a
+second, asks again every 30 s while the ticket stays open (margin moves with
+prices, and a fill can turn the same order from opening into closing), and
+retries a failed check once; a failed refresh shows `--` rather than the
+old answer. The stock ticket checks, for each side, the whole shares the
+ticket plans for that side's button (the quantity it submits, or for a cash
+order the shares its amount buys at the side's entry price, which
+approximates IBKR's own sizing), as a `day` market or limit order, and nothing for a side
+its button would refuse. A quote tick that leaves the share count unchanged
+does not ask again. It shows one commission and the
+margin change for a buy (`L`) and a sell (`S`). The option ticket checks
+the whole contracts its budget buys as the IOC it sends, at the same cap.
+A missing value shows `--` and says why in a tooltip, on hover or keyboard
+focus; a runtime without the read says to update the IBKR bridge (or the
+desktop app).
 
 ### Order types
 
@@ -414,9 +540,11 @@ The order stream is interpreted conservatively:
 - a timeout, transport loss, unclassified IBKR message, malformed/ended event
   stream, or otherwise incomplete post-send outcome reports `indeterminate`.
 
-TWS sends order warnings through the same error callback as failures, and
-`ibapi` 3.3.0 surfaces every order-bound code outside 2100-2169 as a stream
-error that ends the order's subscription. The runtime classifies IBKR message
+TWS sends order warnings through the same error callback as failures.
+`ibapi` delivers the 21xx warning band, cancellations (`202`) and a `399`
+whose text carries a `Warning:` line as notices that leave the order's
+subscription open; every other order-bound code is a stream error that ends
+it. The runtime classifies IBKR message
 codes from explicit lists taken from IBKR's
 [message codes](https://interactivebrokers.github.io/tws-api/message_codes.html)
 (`packages/ibkr-web-bridge/src/gateway/order_messages.rs`):
@@ -427,8 +555,9 @@ codes from explicit lists taken from IBKR's
   (held while shares are located for a short sale), `2109` (outside-RTH flag
   ignored), `2137` (cross-side warning), and `202` (cancelled, which may
   follow a fill). These never decide the outcome. Reading continues until a
-  definitive status; when the message ended the stream, the runtime drops the
-  subscription and reads `reqAllOpenOrders` and `reqCompletedOrders` for the
+  definitive status; when the message ended the stream, or no status arrived
+  before the acknowledgement deadline, the runtime drops the subscription and
+  reads `reqAllOpenOrders` and `reqCompletedOrders` for the
   exact `order_ref` (a completed entry wins over an open one) until a
   definitive status or a four-second follow-up deadline. Without one the
   outcome stays `indeterminate`. After a `202` only a final state (filled,
@@ -503,16 +632,34 @@ shared live IBKR quote stream:
   positive bid, ask or last and its tick rules (a quote with only the
   previous close, or an empty rule list while the bridge's lookup is
   pending, is still arriving, and the quote line stays open meanwhile); the
-  app waits up to 4 seconds for one.
+  app waits up to 4 seconds for one;
+- a stream serving `delayed` (or `delayed_frozen`) data ends that wait at
+  once: IBKR streams delayed data to an account without a streaming
+  subscription for the listing (for example one with only the "US
+  Securities Snapshot and Futures Value Bundle"), and it never turns live by
+  waiting. The order is priced from one IBKR regulatory snapshot instead
+  (`~/lib/ibkr-stock-quote-snapshot`, bridge `0.8.0`): IBKR's live NBBO,
+  requested in real-time mode (`reqMarketDataType(1)`, `snapshot` and
+  `regulatorySnapshot` set) so IBKR answers live or refuses, never falls back
+  to delayed. The bridge waits at most 6 seconds and keeps a one-sided or
+  last-only book collected by then. IBKR bills USD 0.01 per regulatory
+  snapshot (capped each month at the listing's streaming fee), so one is taken only for such an order,
+  never for display. The bridge stops collecting once a live bid and ask
+  arrived. When IBKR refuses it (`10089` missing subscription, `10197`
+  competing live session) or answers delayed, the order is refused with
+  IBKR's reason; an older runtime refuses it as before. The order notice says
+  "priced from a live IBKR snapshot".
 
 The order goes out as `limit` with `outsideRth: true`, keeps an IOC or FOK
 time in force and is otherwise a `day` order, and during the regular session
 a USD order is routed through Adaptive (normal priority), as FD does for USD
 SMART orders. Without a qualifying quote the order is refused during the
-regular session. Outside it only a missing or stale quote sends it to the
-next opening auction as `market_on_open`; every other pricing failure (a
-delayed or frozen quote, no usable price, no tick rules, a TP/SL conflict)
-is refused.
+regular session. Pre-market only a missing or stale quote sends it to that
+morning's opening auction as `market_on_open`; after hours it is refused
+instead of waiting for the next day's open (FD sends it to the open there
+too). Every other pricing failure (a frozen quote, a delayed quote no
+snapshot could replace, no usable price, no tick rules, a TP/SL conflict) is
+refused.
 An auction order is unpriced, needs a share quantity and cannot be a linked
 exit or a bracket parent. So the fallback refuses an order with an explicit
 cap (`marketSlippageBps`, which no auction order would honour and a current
@@ -528,11 +675,13 @@ refuses a stock market order that was not priced this way, so no entry path
 can send one unprotected. The response message says
 how the order was protected.
 
-`instantMarket: true` (the ticket and quick buys set it when IBKR slippage
-protection is off in Settings › Trading) keeps a plain `MKT` during the
-regular session only. The ticket does not set it while its own IOC cap is
-engaged, because an engaged cap is always a bounded order, and a request
-carrying both `instantMarket` and `marketSlippageBps` is refused. Option orders are unaffected; a capped option
+`instantMarket: true` keeps a plain `MKT` during the regular session only.
+The shared request builder (`~/lib/client-exchange-order-request`) sets it on
+every IBKR stock market order without its own cap while IBKR slippage
+protection is off in Settings › Trading, whichever surface placed the order
+(ticket, quick buy, desktop shortcut). An order with a cap, such as the
+ticket's engaged IOC cap or a position close, is always a bounded order, and a
+request carrying both `instantMarket` and `marketSlippageBps` is refused. Option orders are unaffected; a capped option
 buy is already an IOC limit priced from its own quote, and a capped option
 close is bounded as [Slippage caps on stops and option orders](#slippage-caps-on-stops-and-option-orders)
 describes. `outsideRth`, `day`, Adaptive and
@@ -543,6 +692,46 @@ and the market-on-open fallback is refused before anything is sent.
 
 FD reference: `backend/dist/connectors/ibkr.js` (`getProtectedStockLimitPrice`,
 `placeOrder`).
+
+### Market orders while the market is closed
+
+IBKR accepts a market order while its market is closed and holds it (order
+message `399`) until the next open, where it fills at whatever the open
+prints. The web app refuses such an order before it is priced, previewed,
+journaled or sent (`apps/web/src/lib/ibkr-market-hours.ts`). There is no
+override.
+
+- A stock `market` order is refused when no US equity session is open:
+  20:00–04:00 ET, weekends and NYSE holidays, and from 17:00 ET on
+  early-close days, when after-hours ends early. Pre-market and after-hours
+  orders still go out as protected limits. IBKR's overnight venue is not
+  counted, because the bridge never sets IBKR's `includeOvernight` flag.
+- An option `market` order needs the regular option session. The request
+  names the contract, not the underlying, so the latest-closing session
+  (SPY, QQQ and IWM, 16:15 ET) applies to every option.
+- A stock whose cached IBKR quote is in a currency other than USD is not
+  checked, since its exchange's hours are not modelled. Without a cached
+  quote the US hours apply.
+- Limit, stop, touched, trailing and auction orders, market-on-open
+  included, are never refused for the hour: they name their own price or
+  time.
+
+The session is checked again after the quote wait, so an after-hours order
+whose session ends while it waits is refused. It is checked once more just
+before the send, since the preview and the confirmation dialog can run past
+a close: the requested
+market order must still pass the rules above, and a stock order prepared for
+the regular session (an instant `MKT`, or a protected limit routed through
+Adaptive or sent without `outsideRth`) needs that session to still be open.
+After hours, a protected market order without a fresh quote is refused
+instead of going to the next day's opening auction. A runtime before bridge
+`0.5.0`, which cannot work the limit outside regular hours, has its
+pre-market and after-hours protected orders (USD quotes) refused.
+
+Known gaps: a single-stock option `market` order between 16:00 and 16:15 ET
+passes, since only SPY, QQQ and IWM options trade then; and a pre-market
+market-on-open order confirmed after the opening-auction cutoff is not
+checked again.
 
 ### Slippage caps on stops and option orders
 
@@ -583,9 +772,9 @@ skipped it:
   than the cap allows. Anything else is refused with the reason; the order
   never falls back to market. A runtime without the quote read refuses the
   order and names the update. The read is bounded at 15 seconds in the
-  runtime, lock wait and retry included (the desktop sidecar waits 18, the
-  web app 20), so a slow IB Gateway never keeps the order lock past the web
-  app's deadline.
+  runtime, its reconnect retry included (the desktop sidecar waits 18, the
+  web app 20), so the web never gives up on a read the runtime is still
+  running. It takes no order lock and never waits behind an option chain.
 - A capped auction market order has no limit to bound and is refused.
 
 ### Attached TP/SL (bracket orders)
@@ -619,15 +808,30 @@ cancelled), or `unknown` (a child was not confirmed before the acknowledgement
 deadline), with one entry per child in `legs`. A rejected or unknown child with
 an accepted parent is a partial acceptance; the ticket warns that the position
 may be unprotected. A rejected parent rejects the bracket; a parent without a
-definitive state makes the whole bracket `indeterminate`. A leg whose stream
-an informational code ended (a parent sent outside regular hours gets `399`),
-or that IBKR cancelled (`202`), is read back from open and completed orders by
-its own `order_ref` once every undecided leg's stream has ended, under the same
-follow-up deadline.
+definitive state makes the whole bracket `indeterminate`. A leg that received
+an informational code (a parent sent outside regular hours gets `399`), or
+that IBKR cancelled (`202`), and has no definitive state is read back from open
+and completed orders by its own `order_ref`: once every undecided leg's stream
+has ended, or at the acknowledgement deadline when IBKR kept a stream open
+without a status, under the same follow-up deadline.
+
+A market or FOK parent can fill or be cancelled as soon as it arrives, so its
+acknowledgement alone is not answered: the bracket keeps reading its streams
+for the settle grace window, like a plain IOC, FOK or market order, and only
+then answers `resting`/`pending` if nothing followed. A resting limit parent is
+answered on its children's first working status. A read-back that lists a leg
+still working after IBKR reported it ending, or ended after a fill (a 202
+after a partial execution), does not count as stopped: the leg is read again
+until a final entry, and a parent still listed working leaves its children
+`pending`. An order listed in both the open and the completed read keeps the
+larger filled quantity of the two. An execution completes a leg when its
+cumulative quantity reaches the leg's latest known size, `filled + remaining`
+from its last working `orderStatus` or read-back, so a stop the OCA group
+reduced after a take-profit fill is filled at the reduced size.
 
 ### Linked exits (reduce-only)
 
-IBKR has no reduce-only attribute for stock or option orders (`ibapi` 3.3.0's
+IBKR has no reduce-only attribute for stock or option orders (`ibapi`'s
 `Order` has none; `openClose` is for institutional accounts only). Two exits
 armed separately, such as a take profit beside a stop loss, a limit close, or
 a market close beside resting TP/SL, are therefore independent orders: if one
@@ -678,7 +882,9 @@ every cancellation sent before any answer is awaited, and read back from open
 and completed orders. Only then is the new exit placed. An original and its
 copy are therefore both live only while the cancellations travel, and a slow
 or failed new exit never leaves a duplicate behind. The relink itself stands
-even if IBKR then rejects the new exit. If a copy is not confirmed, the copies
+even if IBKR then rejects the new exit. A copy held with an informational code
+(such as `399`) gets a quarter second for a status on its stream and is then read
+back from open orders by its order id. If a copy is not confirmed, the copies
 are cancelled again and the earlier exits are left as they were. If a copy
 fills at once (its price was already through), the position has changed: the
 originals of placed copies are cancelled so none can fill again, any exit of
@@ -787,7 +993,8 @@ cannot overwrite each other's intents:
    `submitting` after a restart is treated as unresolved.
 3. `submitting` and `indeterminate` intents block every IBKR order for the
    same account, in every tab and after renderer, desktop, or bridge restarts.
-   The execution ticket shows the reason, including the exact reference.
+   The execution ticket says orders are paused; its Details toggle shows the
+   full reason, including the exact reference.
 4. Unresolved intents reconcile on startup (while the IBKR connection is
    active) and before every new order for the account, through the same local
    runtime: `POST /v1/client-exchange/orders/reconcile` on the bridge or the
@@ -837,7 +1044,19 @@ only these version 3 operations:
   by `conid`, quoted for the request, with its `underlyingSymbol`, the
   chain's fields and tradability rule, and its tick rules even when it is
   not tradable; a bridge without it answers `not_found`
+- `POST /v1/client-exchange/market-data/stocks/snapshot` — one live IBKR
+  regulatory snapshot of a stock (`symbol`, optional `conid`), answered as
+  `{ version, quote }` with a `live` stock quote and its tick rules (see
+  [Protected market orders](#protected-market-orders)). A bridge before
+  `0.8.0` has no preflight for it; the web app asks only a bridge whose
+  `X-Sunk-Bridge-Release` is `0.8.0` or newer (or not yet known), and treats
+  `not_found` the same way
 - `POST /v1/client-exchange/orders`
+- `POST /v1/client-exchange/orders/preview` — IBKR's what-if estimate of
+  one order (see [Order estimates](#order-estimates)). A bridge before
+  `0.7.0` has no preflight for it, so the browser fails the request; the
+  web app asks only a bridge whose `X-Sunk-Bridge-Release` is `0.7.0` or
+  newer (or not yet known), and treats `not_found` the same way
 - `POST /v1/client-exchange/orders/reconcile`
 - `GET /v1/client-exchange/stream` — WebSocket account-value, live-candle,
   stock-quote and order-event subscriptions.

@@ -2,30 +2,34 @@
 //! the order's outcome when IBKR ends its event stream early.
 //!
 //! TWS reports order warnings through the same `error` callback as failures.
-//! `ibapi` 3.3.0 turns only codes 2100-2169 (and two market-data advisories)
-//! into non-fatal [`SubscriptionItem::Notice`] items. Every other code bound to
-//! an order, including the informational 399 "your order will not be placed at
-//! the exchange until …" message, arrives as `Err(ibapi::Error::Notice)` and
-//! ends that order's subscription before IBKR reports the order's status.
+//! `ibapi` turns the 21xx warning band, its data advisories, cancellation
+//! confirmations and a 399 whose text carries a `Warning:` line (such as "your
+//! order will not be placed at the exchange until …") into non-fatal
+//! [`SubscriptionItem::Notice`] items. Every other code bound to an order
+//! arrives as `Err(ibapi::Error::Notice)` and ends that order's subscription,
+//! possibly before IBKR reports the order's status.
 //!
 //! Classification uses explicit lists of documented codes (see
 //! [`ORDER_FOLLOW_UP_CODES`] and [`ORDER_REJECTION_CODES`]); any other code
 //! keeps the fail-closed `indeterminate` outcome. A follow-up code never
 //! decides the outcome by itself: the order's status does. When a follow-up
-//! code ended the stream, the status is read back from IBKR's open and
-//! completed orders by the order's exact `order_ref`. The message text is kept
-//! as a detail on the definitive response.
+//! code ended the stream, IBKR sent no status before the acknowledgement
+//! deadline, or IBKR was ending the order without its final quantities, the
+//! status is read back from IBKR's open and completed orders by the order's
+//! exact `order_ref`. The message text is kept as a detail on the definitive
+//! response.
 //!
 //! References: IBKR's [TWS API message codes](https://interactivebrokers.github.io/tws-api/message_codes.html)
 //! and the current [TWS API error-code list](https://www.interactivebrokers.com/campus/ibkr-api-page/tws-api-error-codes/).
 
+use super::leg_state::{LegEvent, LegFill, LegState};
 use super::{
     GatewayError, NO_SECURITY_DEFINITION_CODE, OrderResponse, collect_order_snapshot,
-    definitive_order_response, indeterminate_response, order_event_outcome,
-    order_matches_reference,
+    indeterminate_response, order_matches_reference, order_state_response,
 };
+use crate::contract::OrderOutcomeStatus;
 use futures::{Stream, StreamExt};
-use ibapi::orders::{OrderData, OrderStatus, OrderStatusKind, PlaceOrder};
+use ibapi::orders::{Order, OrderData, OrderStatus, OrderStatusKind, PlaceOrder, TimeInForce};
 use ibapi::prelude::{Client, SubscriptionItem};
 use std::future::Future;
 use std::sync::Arc;
@@ -34,6 +38,10 @@ use std::time::Duration;
 /// Longest the runtime reads IBKR order state after an informational message
 /// ended an order's event stream.
 pub(super) const ORDER_FOLLOW_UP_TIMEOUT: Duration = Duration::from_secs(4);
+/// Longest an order's stream is still read after a status that a queued
+/// message of another kind can strengthen (see
+/// [`LegState::awaits_settlement`]).
+pub(super) const ORDER_SETTLE_GRACE: Duration = Duration::from_millis(750);
 /// Delay before the first follow-up read, so the ended subscription releases
 /// its order channel and IBKR's snapshot reply reaches the snapshot reader.
 const FOLLOW_UP_FIRST_DELAY: Duration = Duration::from_millis(150);
@@ -44,6 +52,12 @@ const MAX_PROVIDER_TEXT_CHARS: usize = 400;
 /// Most IBKR notes appended to one response message. With the per-note cap
 /// this keeps a message well inside the web journal's 4096-character limit.
 const MAX_NOTES_PER_MESSAGE: usize = 3;
+/// Detail for an order the last read-back still listed working after IBKR
+/// reported it ending, as when IBKR refuses a cancellation.
+pub(super) const STILL_LISTED_WORKING: &str = "IBKR reported the order ending but still listed it working when last read, so it may still be working at IBKR; check IBKR open orders";
+/// Message for an executed order the last read-back still listed working
+/// after IBKR reported it ending.
+pub(super) const EXECUTED_STILL_LISTED_WORKING: &str = "IBKR reported an execution, and still listed the order working when last read after reporting it ending, so it may still be working at IBKR. Check IBKR open orders";
 /// IBKR "Order cancelled - Reason:" code.
 pub(super) const ORDER_CANCELLED_CODE: i32 = 202;
 
@@ -196,7 +210,7 @@ pub(super) fn with_provider_notes(
     mut response: OrderResponse,
     notes: &[ProviderNote],
 ) -> OrderResponse {
-    if response.status != "indeterminate" {
+    if response.status != OrderOutcomeStatus::Indeterminate {
         response.message = annotated_message(&response.message, response.ok, notes);
     }
     response
@@ -265,7 +279,12 @@ impl ProviderOrders {
     /// Find the order with this exact reference, completed orders first.
     ///
     /// Completed orders are read after open orders, so a completed entry is
-    /// the newer state of an order that finished between the two reads.
+    /// the newer state of an order that finished between the two reads. An
+    /// order listed in both reads keeps the newer entry's status and total,
+    /// and the larger filled quantity of the two, so a fill the open entry
+    /// showed is not lost when the completed entry omits quantities. The
+    /// open entry's total is used only when the completed entry omits it:
+    /// an OCA group can have reduced the order since the open read.
     ///
     /// # Arguments
     ///
@@ -275,11 +294,21 @@ impl ProviderOrders {
     /// # Returns
     ///
     /// The matching order, or none when IBKR does not list it yet.
-    pub(super) fn find(&self, account: &str, order_ref: &str) -> Option<&OrderData> {
-        self.completed
+    pub(super) fn find(&self, account: &str, order_ref: &str) -> Option<OrderData> {
+        let mut matches = self
+            .completed
             .iter()
             .chain(&self.open)
-            .find(|order| order_matches_reference(order, account, order_ref))
+            .filter(|order| order_matches_reference(order, account, order_ref));
+        let mut found = matches.next()?.clone();
+        for other in matches {
+            found.order.filled_quantity =
+                found.order.filled_quantity.max(other.order.filled_quantity);
+            if found.order.total_quantity <= 0.0 {
+                found.order.total_quantity = other.order.total_quantity;
+            }
+        }
+        Some(found)
     }
 }
 
@@ -304,7 +333,7 @@ pub(super) fn snapshot_status_event(order_id: i32, order: &OrderData) -> PlaceOr
     let filled = order.order.filled_quantity.max(0.0);
     PlaceOrder::OrderStatus(OrderStatus {
         order_id,
-        status: order.order_state.status,
+        status: order.order_state.status.clone(),
         filled,
         remaining: (order.order.total_quantity - filled).max(0.0),
         ..Default::default()
@@ -321,28 +350,14 @@ pub(super) fn completed_reason(order: &OrderData) -> Option<ProviderNote> {
     (not_working && !text.is_empty()).then_some(ProviderNote { code: None, text })
 }
 
-/// Whether an order status is final: filled, cancelled, or inactive.
-pub(super) fn is_terminal(status: OrderStatusKind) -> bool {
-    matches!(
-        status,
-        OrderStatusKind::Filled
-            | OrderStatusKind::Cancelled
-            | OrderStatusKind::ApiCancelled
-            | OrderStatusKind::Inactive
-    )
-}
-
-/// Whether an event reports a working (non-final) status for this order.
+/// Whether IBKR may still work an order with this status: submitted, held,
+/// in flight, or reported with a status `ibapi` does not model.
 ///
-/// After IBKR cancels an order (202), such an event is stale and must not
-/// settle the outcome. Executions are fills and always count.
-pub(super) fn reports_working_status(order_id: i32, event: &PlaceOrder) -> bool {
-    let status = match event {
-        PlaceOrder::OrderStatus(status) if status.order_id == order_id => status.status,
-        PlaceOrder::OpenOrder(order) if order.order_id == order_id => order.order_state.status,
-        _ => return false,
-    };
-    !is_terminal(status)
+/// Only a final status (filled, cancelled, inactive) rules an order out. An
+/// unrecognized status counts as working, so checks that guard against
+/// overlapping exits or confirm a cancel never overlook a live order.
+pub(super) fn may_be_working(status: &OrderStatusKind) -> bool {
+    !status.is_terminal()
 }
 
 /// Read IBKR order state until `decide` settles or the budget runs out.
@@ -392,6 +407,9 @@ where
 pub(super) struct OutcomeDeadlines {
     /// Longest the order's event stream is read.
     pub(super) acknowledgement: Duration,
+    /// Longest the stream is still read after a status that
+    /// [`LegState::awaits_settlement`], bounded by `acknowledgement`.
+    pub(super) settle: Duration,
     /// Longest IBKR order state is read after a follow-up message.
     pub(super) follow_up: Duration,
 }
@@ -405,6 +423,39 @@ pub(super) struct SubmittedOrder<'a> {
     pub(super) account: &'a str,
     /// Caller-generated `sunk-<uuid>` reference sent as `order_ref`.
     pub(super) customer_order_id: &'a str,
+    /// Quantity the order was submitted for.
+    pub(super) quantity: f64,
+    /// IBKR can execute or end the order as soon as it arrives (see
+    /// [`changes_on_arrival`]), so a working report alone is not answered
+    /// before the settle grace window.
+    pub(super) changes_on_arrival: bool,
+}
+
+/// Whether IBKR can execute or end `order` as soon as it arrives, so its
+/// first working report is likely followed at once by a fill or a
+/// cancellation.
+///
+/// That holds for time in force `IOC` and `FOK`, which IBKR cancels
+/// unless they execute at once, and for market orders that are not
+/// on-open auction orders (`MKT` with `OPG` waits for the opening auction).
+/// Resting orders (limits, stops, GTC) are not: their working report is
+/// their answer.
+///
+/// # Arguments
+///
+/// * `order` - The order as sent to IBKR.
+///
+/// # Returns
+///
+/// True when the order's working report is held for the settle grace.
+pub(super) fn changes_on_arrival(order: &Order) -> bool {
+    let immediate_tif = matches!(
+        order.tif,
+        TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill
+    );
+    let market =
+        order.order_type.trim().eq_ignore_ascii_case("MKT") && order.tif != TimeInForce::OnOpen;
+    immediate_tif || market
 }
 
 impl SubmittedOrder<'_> {
@@ -417,29 +468,270 @@ impl SubmittedOrder<'_> {
     }
 }
 
-/// How reading one order's event stream ended.
-enum Streamed {
-    /// The stream produced a definitive or fail-closed outcome.
-    Decided(Box<OrderResponse>),
-    /// The stream ended before a definitive state.
-    Ended,
-    /// The acknowledgement deadline passed.
-    TimedOut,
+/// One plain order's lifecycle and what its event stream has shown.
+///
+/// Events fold into one [`LegState`]. A state that
+/// [`LegState::awaits_settlement`] is answered only once the stream ends or
+/// the caller's grace window passes, so a 201 or an execution queued right
+/// behind an `Inactive` or `Cancelled` status, or the `Filled` status behind
+/// an execution, still counts. An order that [`changes_on_arrival`] (IOC,
+/// FOK, market) waits the same way on an acknowledgement (`PendingSubmit`,
+/// `PreSubmitted`, `Submitted`), since its fill or cancellation usually
+/// follows at once; a resting order is answered on its first working
+/// report.
+#[derive(Debug)]
+struct PlainOrder<'a> {
+    order: SubmittedOrder<'a>,
+    state: LegState,
+    /// The order's size and executed quantity.
+    fill: LegFill,
+    notes: Vec<ProviderNote>,
+    /// IBKR's rejection message, kept for a rejected answer.
+    rejection: Option<String>,
+    /// IBKR was ending the order when a read-back still listed it working,
+    /// so only a final snapshot entry settles it.
+    awaiting_final: bool,
+}
+
+impl<'a> PlainOrder<'a> {
+    /// Start tracking a submitted order.
+    fn new(order: SubmittedOrder<'a>) -> Self {
+        Self {
+            order,
+            state: LegState::default(),
+            fill: LegFill::new(order.quantity),
+            notes: Vec::new(),
+            rejection: None,
+            awaiting_final: false,
+        }
+    }
+
+    /// Fold one provider event into the state, after taking the size and
+    /// execution it reports (see [`LegFill`]).
+    fn fold(&mut self, event: &PlaceOrder) -> Option<LegEvent> {
+        let completes = self.fill.observe(self.order.order_id, event);
+        let fact = LegEvent::from_provider(self.order.order_id, self.fill.size(), event);
+        if let Some(fact) = fact {
+            self.state = self.state.after(fact);
+        }
+        if completes {
+            self.state = self.state.after(LegEvent::Filled);
+            return Some(LegEvent::Filled);
+        }
+        fact
+    }
+
+    fn response(&self) -> Option<OrderResponse> {
+        order_state_response(
+            self.order.account,
+            self.order.customer_order_id,
+            self.order.order_id,
+            self.state,
+            self.rejection.as_deref(),
+        )
+    }
+
+    fn annotated(&self, response: OrderResponse) -> OrderResponse {
+        with_provider_notes(response, &self.notes)
+    }
+
+    /// Whether the order has an answer that only a short grace window may
+    /// still strengthen: a state that [`LegState::awaits_settlement`], or an
+    /// acknowledgement of an order that [`changes_on_arrival`].
+    fn settling(&self) -> bool {
+        self.state.awaits_settlement()
+            || (self.order.changes_on_arrival
+                && matches!(self.state, LegState::Submitting | LegState::Working))
+    }
+
+    /// Apply one stream item.
+    ///
+    /// A message this runtime does not classify, or a failed stream, answers
+    /// `indeterminate` at once only while the order is undecided; a decided
+    /// order goes on through the same grace window and read-back as any
+    /// other item, like a bracket parent.
+    ///
+    /// # Arguments
+    ///
+    /// * `item` - One item of the order's `place_order` stream.
+    ///
+    /// # Returns
+    ///
+    /// The final response once the stream decided the order, or none while
+    /// more of the stream is needed.
+    fn apply(
+        &mut self,
+        item: Result<SubscriptionItem<PlaceOrder>, ibapi::Error>,
+    ) -> Option<OrderResponse> {
+        let (notice, ended_stream) = match item {
+            Ok(SubscriptionItem::Data(event)) => {
+                self.fold(&event);
+                return self.decided();
+            }
+            Ok(SubscriptionItem::Notice(notice)) => (notice, false),
+            Err(ibapi::Error::Notice(notice)) => (notice, true),
+            Err(error) => {
+                if self.response().is_none() {
+                    return Some(
+                        self.order
+                            .indeterminate(&format!("the order event stream failed: {error}")),
+                    );
+                }
+                return self.decided();
+            }
+        };
+        match classify_order_message(notice.code, &notice.message) {
+            OrderMessage::FollowUp(note) => {
+                if note.is_cancellation() {
+                    self.state = self.state.after(LegEvent::Ending { executed: false });
+                }
+                self.notes.push(note);
+                self.decided()
+            }
+            OrderMessage::Rejected(text) => {
+                self.state = self.state.after(LegEvent::Rejected);
+                self.rejection = Some(format!("[{}] {text}", notice.code));
+                self.decided()
+            }
+            OrderMessage::Unknown if self.response().is_none() => {
+                let detail = if ended_stream {
+                    format!(
+                        "the order event stream failed: [{}] {}",
+                        notice.code, notice.message
+                    )
+                } else {
+                    format!(
+                        "IBKR returned a post-submission warning: [{}] {}",
+                        notice.code, notice.message
+                    )
+                };
+                Some(self.order.indeterminate(&detail))
+            }
+            OrderMessage::Unknown => self.decided(),
+        }
+    }
+
+    fn decided(&self) -> Option<OrderResponse> {
+        if self.settling() {
+            return None;
+        }
+        self.response()
+    }
+
+    /// The answer once the stream ended or the grace window passed, if the
+    /// events already decide it.
+    fn settled(&self) -> Option<OrderResponse> {
+        self.response().map(|response| self.annotated(response))
+    }
+
+    /// Whether the order must be read back from IBKR to be decided: IBKR is
+    /// ending it without its final quantities (including a pending
+    /// cancellation after an execution, which still has an answer), or it
+    /// is undecided and IBKR attached an informational message.
+    fn needs_follow_up(&self) -> bool {
+        self.state.is_ending() || (self.response().is_none() && !self.notes.is_empty())
+    }
+
+    /// Fold one read-back snapshot.
+    ///
+    /// An order IBKR is ending, or reported ended after a fill, only settles
+    /// on a final entry (see [`LegState::awaits_final_entry`]): a working
+    /// entry can predate the end. Its fill still counts at once, so an
+    /// execution is kept even when the final entry reports no quantity. An
+    /// entry that leaves the order ending (a pending cancellation) keeps the
+    /// follow-up reading too, even when an execution already answers it.
+    ///
+    /// # Returns
+    ///
+    /// The final response once the snapshot decides the order.
+    fn apply_snapshot(&mut self, orders: &ProviderOrders) -> Option<OrderResponse> {
+        let found = orders.find(self.order.account, self.order.customer_order_id)?;
+        let ending = self.state.awaits_final_entry() || self.awaiting_final;
+        if ending && !found.order_state.status.is_terminal() {
+            self.awaiting_final = true;
+            if found.order.filled_quantity > 0.0 {
+                self.state = self.state.after(LegEvent::Executed);
+            }
+            return None;
+        }
+        // Same mapping as the live stream: `PendingSubmit` is an
+        // acknowledgement, while `ApiPending` and `PendingCancel` keep
+        // reading. Reconciliation (`reconciled_order_status`) instead counts
+        // any listed order as found, because it only proves that the order
+        // reached IBKR.
+        self.fold(&snapshot_status_event(self.order.order_id, &found))?;
+        self.awaiting_final = false;
+        if self.state.is_ending() {
+            return None;
+        }
+        let outcome = self.response()?;
+        if !outcome.ok
+            && let Some(reason) = completed_reason(&found)
+        {
+            self.notes.push(reason);
+        }
+        Some(self.annotated(outcome))
+    }
+
+    /// The answer when neither the stream nor a read-back decided the order.
+    ///
+    /// # Arguments
+    ///
+    /// * `timed_out` - Whether the acknowledgement deadline ended the stream.
+    /// * `read_back` - Whether IBKR order state was read back.
+    ///
+    /// An order the last read-back still listed working after IBKR reported
+    /// it ending keeps its safe-side status, with a message that it may still
+    /// be working at IBKR.
+    fn finish(self, timed_out: bool, read_back: bool) -> OrderResponse {
+        if self.awaiting_final {
+            return match self.response() {
+                Some(response) if response.ok => self.annotated(OrderResponse {
+                    message: format!("{EXECUTED_STILL_LISTED_WORKING} ({})", self.order.order_id),
+                    ..response
+                }),
+                _ => self.order.indeterminate(STILL_LISTED_WORKING),
+            };
+        }
+        if let Some(outcome) = self.settled() {
+            return outcome;
+        }
+        let detail = match (read_back, self.notes.is_empty()) {
+            (true, false) => format!(
+                "IBKR sent {} but did not confirm the order state",
+                describe_notes(&self.notes)
+            ),
+            (true, true) => {
+                "IBKR reported the order ending but did not confirm its final state".to_string()
+            }
+            (false, _) if timed_out => "the order acknowledgement timed out".to_string(),
+            (false, _) => "the order event stream ended without a definitive state".to_string(),
+        };
+        self.order.indeterminate(&detail)
+    }
 }
 
 /// Turn one order's provider events into its outcome.
 ///
 /// Events are read until a definitive state. Documented informational codes
-/// are kept as details and reading continues; when one ended the stream, the
-/// order's state is read back from IBKR's open and completed orders. Unknown
-/// codes, transport failures, and deadlines stay `indeterminate`.
+/// are kept as details and reading continues. A state that
+/// [`LegState::awaits_settlement`], or an acknowledgement of an order that
+/// [`changes_on_arrival`], keeps reading for `deadlines.settle`, restarted
+/// whenever the state changes and never past the acknowledgement deadline,
+/// so a rejection, execution or cancellation queued behind it is not lost.
+/// When IBKR is ending the order without its final quantities (a pending
+/// cancellation included, with or without an execution), or the order is
+/// still undecided after an informational message, its state is read back
+/// from IBKR's open and completed orders. Unknown codes and transport
+/// failures on an undecided order, and deadlines, stay `indeterminate`; on a
+/// decided order they settle like any other item.
 ///
 /// # Arguments
 ///
 /// * `events` - The order's event stream; dropped before any follow-up read so
 ///   IBKR's snapshot replies reach the snapshot reader.
 /// * `order` - Identity of the submitted order.
-/// * `deadlines` - Stream and follow-up deadlines.
+/// * `deadlines` - Stream, grace and follow-up deadlines.
 /// * `read` - Reads IBKR's open and completed orders.
 ///
 /// # Returns
@@ -456,827 +748,45 @@ where
     R: FnMut() -> Fut,
     Fut: Future<Output = Result<ProviderOrders, GatewayError>>,
 {
-    let mut notes: Vec<ProviderNote> = Vec::new();
-    let streamed = tokio::time::timeout(deadlines.acknowledgement, async {
-        while let Some(event) = events.next().await {
-            let (notice, ended_stream) = match event {
-                Ok(SubscriptionItem::Data(event)) => {
-                    let cancelled = notes.iter().any(ProviderNote::is_cancellation);
-                    if cancelled && reports_working_status(order.order_id, &event) {
-                        continue;
-                    }
-                    match order_event_outcome(
-                        order.order_id,
-                        order.account,
-                        order.customer_order_id,
-                        event,
-                    ) {
-                        Some(outcome) => return Streamed::Decided(Box::new(outcome)),
-                        None => continue,
-                    }
+    let mut tracker = PlainOrder::new(order);
+    let acknowledgement = tokio::time::Instant::now() + deadlines.acknowledgement;
+    let mut settle_by = None;
+    let (decided, timed_out) = loop {
+        let deadline = settle_by.map_or(acknowledgement, |at| acknowledgement.min(at));
+        match tokio::time::timeout_at(deadline, events.next()).await {
+            Ok(Some(item)) => {
+                let before = tracker.state;
+                if let Some(outcome) = tracker.apply(item) {
+                    break (Some(outcome), false);
                 }
-                Ok(SubscriptionItem::Notice(notice)) => (notice, false),
-                Err(ibapi::Error::Notice(notice)) => (notice, true),
-                Err(error) => {
-                    return Streamed::Decided(Box::new(
-                        order.indeterminate(&format!("the order event stream failed: {error}")),
-                    ));
-                }
-            };
-            match classify_order_message(notice.code, &notice.message) {
-                OrderMessage::FollowUp(note) => notes.push(note),
-                OrderMessage::Rejected(text) => {
-                    return Streamed::Decided(Box::new(definitive_order_response(
-                        order.account,
-                        order.customer_order_id,
-                        order.order_id,
-                        false,
-                        "rejected",
-                        &format!("IBKR rejected the order: [{}] {text}", notice.code),
-                    )));
-                }
-                OrderMessage::Unknown if ended_stream => {
-                    return Streamed::Decided(Box::new(order.indeterminate(&format!(
-                        "the order event stream failed: [{}] {}",
-                        notice.code, notice.message
-                    ))));
-                }
-                OrderMessage::Unknown => {
-                    return Streamed::Decided(Box::new(order.indeterminate(&format!(
-                        "IBKR returned a post-submission warning: [{}] {}",
-                        notice.code, notice.message
-                    ))));
-                }
+                settle_by = match settle_by {
+                    _ if !tracker.settling() => None,
+                    Some(at) if tracker.state == before => Some(at),
+                    _ => Some(tokio::time::Instant::now() + deadlines.settle),
+                };
             }
+            Ok(None) => break (None, false),
+            Err(_) => break (None, true),
         }
-        Streamed::Ended
-    })
-    .await
-    .unwrap_or(Streamed::TimedOut);
+    };
     // Release the order channel so snapshot replies for this order are routed
     // to the snapshot reader instead of the ended subscription.
     drop(events);
-    match streamed {
-        Streamed::Decided(outcome) => with_provider_notes(*outcome, &notes),
-        Streamed::Ended if notes.is_empty() => {
-            order.indeterminate("the order event stream ended without a definitive state")
-        }
-        Streamed::TimedOut if notes.is_empty() => {
-            order.indeterminate("the order acknowledgement timed out")
-        }
-        Streamed::Ended | Streamed::TimedOut => {
-            let cancelled = notes.iter().any(ProviderNote::is_cancellation);
-            let settled = follow_up(deadlines.follow_up, read, |orders| {
-                let found = orders.find(order.account, order.customer_order_id)?;
-                if cancelled && !is_terminal(found.order_state.status) {
-                    return None;
-                }
-                // Same mapping as the live stream: `PendingSubmit` is an
-                // acknowledgement, while `ApiPending` and `PendingCancel` keep
-                // reading. Reconciliation (`reconciled_order_status`) instead
-                // counts any listed order as found, because it only proves
-                // that the order reached IBKR.
-                let outcome = order_event_outcome(
-                    order.order_id,
-                    order.account,
-                    order.customer_order_id,
-                    snapshot_status_event(order.order_id, found),
-                )?;
-                Some((outcome, completed_reason(found)))
-            })
-            .await;
-            match settled {
-                Some((outcome, reason)) => {
-                    if !outcome.ok
-                        && let Some(reason) = reason
-                    {
-                        notes.push(reason);
-                    }
-                    with_provider_notes(outcome, &notes)
-                }
-                None => order.indeterminate(&format!(
-                    "IBKR sent {} but did not confirm the order state",
-                    describe_notes(&notes)
-                )),
-            }
-        }
+    if let Some(outcome) = decided {
+        return tracker.annotated(outcome);
+    }
+    if !tracker.needs_follow_up() {
+        return tracker.finish(timed_out, false);
+    }
+    match follow_up(deadlines.follow_up, read, |orders| {
+        tracker.apply_snapshot(orders)
+    })
+    .await
+    {
+        Some(outcome) => outcome,
+        None => tracker.finish(timed_out, true),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::contract::PROTOCOL_VERSION;
-    use futures::stream;
-    use ibapi::Notice;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const ACCOUNT: &str = "DU1234528";
-    const REFERENCE: &str = "sunk-dff9dd49-06ba-4c61-9e4a-8a6ea3fb2a3f";
-    const ORDER_ID: i32 = 41;
-    /// The 399 text the owner's paper Gateway sent on 2026-09-30.
-    const HELD_UNTIL_OPEN: &str = "Order Message:\nSELL 130 SPY ARCA\nWarning: Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern.";
-
-    type Item = Result<SubscriptionItem<PlaceOrder>, ibapi::Error>;
-
-    fn notice(code: i32, message: &str) -> Notice {
-        Notice {
-            code,
-            message: message.to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        }
-    }
-
-    fn stream_error(code: i32, message: &str) -> Item {
-        Err(ibapi::Error::Notice(notice(code, message)))
-    }
-
-    fn status(status: OrderStatusKind) -> Item {
-        Ok(SubscriptionItem::Data(PlaceOrder::OrderStatus(
-            OrderStatus {
-                order_id: ORDER_ID,
-                status,
-                ..Default::default()
-            },
-        )))
-    }
-
-    fn provider_order(status: OrderStatusKind, filled: f64, completed: &str) -> OrderData {
-        let mut order = OrderData {
-            order_id: ORDER_ID,
-            ..Default::default()
-        };
-        order.order.order_ref = REFERENCE.to_string();
-        order.order.account = ACCOUNT.to_string();
-        order.order.total_quantity = 130.0;
-        order.order.filled_quantity = filled;
-        order.order_state.status = status;
-        order.order_state.completed_status = completed.to_string();
-        order
-    }
-
-    fn submitted() -> SubmittedOrder<'static> {
-        SubmittedOrder {
-            order_id: ORDER_ID,
-            account: ACCOUNT,
-            customer_order_id: REFERENCE,
-        }
-    }
-
-    fn deadlines() -> OutcomeDeadlines {
-        OutcomeDeadlines {
-            acknowledgement: Duration::from_millis(500),
-            follow_up: Duration::from_millis(400),
-        }
-    }
-
-    /// Run the single-order outcome over fixed events and snapshot replies.
-    async fn outcome(events: Vec<Item>, snapshots: Vec<ProviderOrders>) -> (OrderResponse, usize) {
-        let reads = AtomicUsize::new(0);
-        let snapshots = std::sync::Mutex::new(snapshots.into_iter());
-        let response = single_order_outcome(stream::iter(events), submitted(), deadlines(), || {
-            reads.fetch_add(1, Ordering::SeqCst);
-            let next = snapshots.lock().expect("snapshot fixture").next();
-            async move { next.ok_or_else(|| GatewayError::Unavailable("no snapshot".to_string())) }
-        })
-        .await;
-        (response, reads.load(Ordering::SeqCst))
-    }
-
-    fn open(order: OrderData) -> ProviderOrders {
-        ProviderOrders {
-            open: vec![order],
-            completed: Vec::new(),
-        }
-    }
-
-    fn completed(order: OrderData) -> ProviderOrders {
-        ProviderOrders {
-            open: Vec::new(),
-            completed: vec![order],
-        }
-    }
-
-    #[test]
-    fn documented_codes_are_classified_explicitly() {
-        assert_eq!(
-            classify_order_message(399, HELD_UNTIL_OPEN),
-            OrderMessage::FollowUp(ProviderNote {
-                code: Some(399),
-                text: "Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern".to_string(),
-            })
-        );
-        for code in ORDER_FOLLOW_UP_CODES {
-            assert!(matches!(
-                classify_order_message(code, "text"),
-                OrderMessage::FollowUp(_)
-            ));
-        }
-        assert_eq!(
-            classify_order_message(201, "Order rejected - Reason:\nYOUR ORDER IS NOT ACCEPTED."),
-            OrderMessage::Rejected(
-                "Order rejected - Reason: YOUR ORDER IS NOT ACCEPTED".to_string()
-            )
-        );
-        for code in ORDER_REJECTION_CODES {
-            assert!(matches!(
-                classify_order_message(code, "text"),
-                OrderMessage::Rejected(_)
-            ));
-        }
-        for code in [0, 103, 105, 161, 321, 2100, 2110, 10148, 10197] {
-            assert_eq!(classify_order_message(code, "text"), OrderMessage::Unknown);
-        }
-    }
-
-    #[test]
-    fn provider_text_is_single_line_and_bounded() {
-        assert_eq!(single_line("  a\n b \t c..  "), "a b c");
-        let long = "x".repeat(MAX_PROVIDER_TEXT_CHARS + 10);
-        assert_eq!(
-            single_line(&long).chars().count(),
-            MAX_PROVIDER_TEXT_CHARS + 1
-        );
-        assert_eq!(provider_text("Warning:"), "Warning:");
-        assert_eq!(
-            provider_text("Order cancelled - Reason: "),
-            "Order cancelled"
-        );
-        assert_eq!(
-            provider_text("Order cancelled - Reason: Cancelled by System"),
-            "Order cancelled - Reason: Cancelled by System"
-        );
-    }
-
-    #[tokio::test]
-    async fn held_until_open_then_presubmitted_is_accepted_with_the_warning() {
-        let (response, reads) = outcome(
-            vec![
-                stream_error(399, HELD_UNTIL_OPEN),
-                status(OrderStatusKind::PreSubmitted),
-            ],
-            Vec::new(),
-        )
-        .await;
-        assert_eq!(reads, 0, "a stream that continues needs no follow-up");
-        assert!(response.ok);
-        assert_eq!(response.status, "resting");
-        assert_eq!(response.version, PROTOCOL_VERSION);
-        assert_eq!(response.order_id.as_deref(), Some("41"));
-        assert_eq!(
-            response.message,
-            "IBKR order is working (41). IBKR warning 399: Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern."
-        );
-    }
-
-    #[tokio::test]
-    async fn held_until_open_that_ends_the_stream_reads_the_open_order_back() {
-        let (response, reads) = outcome(
-            vec![stream_error(399, HELD_UNTIL_OPEN)],
-            vec![
-                ProviderOrders::default(),
-                open(provider_order(OrderStatusKind::PreSubmitted, 0.0, "")),
-            ],
-        )
-        .await;
-        assert_eq!(reads, 2, "an order not listed yet is read again");
-        assert!(response.ok);
-        assert_eq!(response.status, "resting");
-        assert!(response.message.ends_with(
-            "IBKR warning 399: Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern."
-        ));
-        assert_eq!(response.customer_order_id.as_deref(), Some(REFERENCE));
-    }
-
-    #[tokio::test]
-    async fn held_until_open_then_cancelled_reports_the_cancellation_with_its_reason() {
-        let (streamed, _) = outcome(
-            vec![
-                stream_error(399, HELD_UNTIL_OPEN),
-                status(OrderStatusKind::Cancelled),
-            ],
-            Vec::new(),
-        )
-        .await;
-        assert!(!streamed.ok);
-        assert_eq!(streamed.status, "rejected");
-        assert!(streamed.message.starts_with(
-            "IBKR order rejected or cancelled (41). IBKR warning 399: Your order will not be placed"
-        ));
-
-        let (read_back, _) = outcome(
-            vec![stream_error(399, HELD_UNTIL_OPEN)],
-            vec![completed(provider_order(
-                OrderStatusKind::Cancelled,
-                0.0,
-                "Cancelled by System: order would cross",
-            ))],
-        )
-        .await;
-        assert!(!read_back.ok);
-        assert_eq!(read_back.status, "rejected");
-        assert!(
-            read_back
-                .message
-                .ends_with("IBKR reason: Cancelled by System: order would cross.")
-        );
-    }
-
-    #[tokio::test]
-    async fn cancellation_after_a_fill_is_accepted_not_rejected() {
-        let (response, _) = outcome(
-            vec![stream_error(202, "Order cancelled - Reason: ")],
-            vec![completed(provider_order(
-                OrderStatusKind::Cancelled,
-                30.0,
-                "Cancelled",
-            ))],
-        )
-        .await;
-        assert!(response.ok);
-        assert_eq!(response.status, "accepted");
-        assert!(
-            response
-                .message
-                .contains("IBKR warning 202: Order cancelled")
-        );
-    }
-
-    #[tokio::test]
-    async fn cancellation_is_settled_only_by_a_final_state() {
-        let (response, reads) = outcome(
-            vec![
-                stream_error(202, "Order cancelled - Reason: "),
-                status(OrderStatusKind::Submitted),
-            ],
-            vec![
-                open(provider_order(OrderStatusKind::Submitted, 0.0, "")),
-                ProviderOrders {
-                    open: vec![provider_order(OrderStatusKind::Submitted, 0.0, "")],
-                    completed: vec![provider_order(OrderStatusKind::Cancelled, 0.0, "")],
-                },
-            ],
-        )
-        .await;
-        assert_eq!(reads, 2, "the stale working entry is read again");
-        assert!(!response.ok);
-        assert_eq!(response.status, "rejected");
-        assert_eq!(
-            response.message,
-            "IBKR order rejected or cancelled (41). IBKR reason 202: Order cancelled."
-        );
-    }
-
-    #[test]
-    fn appended_notes_are_bounded() {
-        let notes = (0..6)
-            .map(|index| ProviderNote {
-                code: Some(399),
-                text: format!("message {index}"),
-            })
-            .collect::<Vec<_>>();
-        let message = annotated_message("IBKR order is working (41)", true, &notes);
-        assert_eq!(
-            message,
-            "IBKR order is working (41). IBKR warning 399: message 0. IBKR warning 399: message 1. IBKR warning 399: message 2. IBKR sent 3 more messages."
-        );
-        let worst = (0..50)
-            .map(|index| ProviderNote {
-                code: Some(399),
-                text: single_line(&format!(
-                    "{index}{}",
-                    "x".repeat(MAX_PROVIDER_TEXT_CHARS * 2)
-                )),
-            })
-            .collect::<Vec<_>>();
-        assert!(annotated_message("base", true, &worst).chars().count() < 4096);
-    }
-
-    #[test]
-    fn rejection_reasons_are_labelled_apart_from_warnings() {
-        let notes = [
-            ProviderNote {
-                code: Some(399),
-                text: "held".to_string(),
-            },
-            ProviderNote {
-                code: None,
-                text: "Cancelled by System".to_string(),
-            },
-        ];
-        assert_eq!(
-            annotated_message("rejected (1)", false, &notes),
-            "rejected (1). IBKR warning 399: held. IBKR reason: Cancelled by System."
-        );
-    }
-
-    #[tokio::test]
-    async fn documented_rejection_is_definitive() {
-        let (response, reads) = outcome(
-            vec![stream_error(
-                201,
-                "Order rejected - Reason: YOUR ORDER IS NOT ACCEPTED. IN ORDER TO OBTAIN THE DESIRED POSITION",
-            )],
-            Vec::new(),
-        )
-        .await;
-        assert_eq!(reads, 0);
-        assert!(!response.ok);
-        assert_eq!(response.status, "rejected");
-        assert_eq!(response.order_id.as_deref(), Some("41"));
-        assert!(response.message.starts_with(
-            "IBKR rejected the order: [201] Order rejected - Reason: YOUR ORDER IS NOT ACCEPTED"
-        ));
-    }
-
-    #[tokio::test]
-    async fn unknown_stream_error_stays_indeterminate() {
-        let (response, reads) = outcome(
-            vec![stream_error(
-                10148,
-                "OrderId 41 that needs to be cancelled can not be cancelled",
-            )],
-            vec![open(provider_order(OrderStatusKind::PreSubmitted, 0.0, ""))],
-        )
-        .await;
-        assert_eq!(reads, 0, "unknown codes never trigger a follow-up");
-        assert!(!response.ok);
-        assert_eq!(response.status, "indeterminate");
-        assert_eq!(response.order_id, None);
-        assert!(
-            response
-                .message
-                .contains("the order event stream failed: [10148]")
-        );
-    }
-
-    #[tokio::test]
-    async fn unknown_warning_notice_stays_indeterminate() {
-        let (response, _) = outcome(
-            vec![Ok(SubscriptionItem::Notice(notice(
-                2100,
-                "New account data requested",
-            )))],
-            Vec::new(),
-        )
-        .await;
-        assert_eq!(response.status, "indeterminate");
-        assert!(response.message.contains("post-submission warning: [2100]"));
-    }
-
-    #[tokio::test]
-    async fn documented_warning_notice_keeps_reading_the_stream() {
-        let (response, _) = outcome(
-            vec![
-                Ok(SubscriptionItem::Notice(notice(
-                    2109,
-                    "Order Event Warning: Attribute \"Outside Regular Trading Hours\" is ignored based on the order type and destination. PlaceOrder is now being processed.",
-                ))),
-                status(OrderStatusKind::Submitted),
-            ],
-            Vec::new(),
-        )
-        .await;
-        assert!(response.ok);
-        assert_eq!(response.status, "resting");
-        assert!(
-            response.message.contains(
-                "IBKR warning 2109: Attribute \"Outside Regular Trading Hours\" is ignored"
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn follow_up_without_provider_confirmation_stays_indeterminate() {
-        let (response, reads) = outcome(
-            vec![stream_error(399, HELD_UNTIL_OPEN)],
-            vec![
-                open(provider_order(OrderStatusKind::ApiPending, 0.0, "")),
-                ProviderOrders::default(),
-            ],
-        )
-        .await;
-        assert!(reads >= 2);
-        assert_eq!(response.status, "indeterminate");
-        assert_eq!(
-            response.message,
-            "IBKR order outcome is unknown: IBKR sent [399] Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern but did not confirm the order state. Verify provider state before submitting again"
-        );
-    }
-
-    #[tokio::test]
-    async fn plain_stream_end_and_timeout_stay_indeterminate_without_follow_up() {
-        let (ended, reads) = outcome(Vec::new(), vec![ProviderOrders::default()]).await;
-        assert_eq!(reads, 0);
-        assert!(ended.message.contains("ended without a definitive state"));
-
-        let reads = AtomicUsize::new(0);
-        let timed_out = single_order_outcome(
-            stream::pending::<Item>(),
-            submitted(),
-            OutcomeDeadlines {
-                acknowledgement: Duration::from_millis(20),
-                follow_up: Duration::from_millis(20),
-            },
-            || {
-                reads.fetch_add(1, Ordering::SeqCst);
-                async { Ok(ProviderOrders::default()) }
-            },
-        )
-        .await;
-        assert_eq!(reads.load(Ordering::SeqCst), 0);
-        assert!(timed_out.message.contains("acknowledgement timed out"));
-    }
-
-    #[test]
-    fn snapshot_lookup_matches_the_exact_reference_and_account() {
-        let mut other_account = provider_order(OrderStatusKind::PreSubmitted, 0.0, "");
-        other_account.order.account = "DU0000001".to_string();
-        let mut other_reference = provider_order(OrderStatusKind::PreSubmitted, 0.0, "");
-        other_reference.order.order_ref = "sunk-other".to_string();
-        let orders = ProviderOrders {
-            open: vec![other_account, other_reference],
-            completed: Vec::new(),
-        };
-        assert!(orders.find(ACCOUNT, REFERENCE).is_none());
-    }
-
-    #[test]
-    fn snapshot_statuses_follow_the_live_stream_classification() {
-        let classify = |status| {
-            order_event_outcome(
-                ORDER_ID,
-                ACCOUNT,
-                REFERENCE,
-                snapshot_status_event(ORDER_ID, &provider_order(status, 0.0, "")),
-            )
-        };
-        for status in [OrderStatusKind::ApiPending, OrderStatusKind::PendingCancel] {
-            assert!(
-                classify(status).is_none(),
-                "{status:?} keeps the follow-up reading"
-            );
-        }
-        // A pending submission is an acknowledgement on the live stream too.
-        assert_eq!(
-            classify(OrderStatusKind::PendingSubmit)
-                .expect("acknowledged")
-                .status,
-            "accepted"
-        );
-        let mut filled = provider_order(OrderStatusKind::Filled, 130.0, "");
-        filled.order.filled_quantity = 130.0;
-        let event = snapshot_status_event(ORDER_ID, &filled);
-        let outcome = order_event_outcome(ORDER_ID, ACCOUNT, REFERENCE, event).expect("filled");
-        assert_eq!(outcome.status, "filled");
-    }
-
-    /// A loopback TWS that completes the API handshake, answers every
-    /// `PlaceOrder` with one error frame for that order id, and answers order
-    /// snapshots with the last placed order in a fixed state.
-    mod fake_tws {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{TcpListener, TcpStream};
-
-        fn varint(mut value: u64, out: &mut Vec<u8>) {
-            loop {
-                let byte = (value & 0x7f) as u8;
-                value >>= 7;
-                if value == 0 {
-                    out.push(byte);
-                    return;
-                }
-                out.push(byte | 0x80);
-            }
-        }
-
-        fn int_field(field: u64, value: u64, out: &mut Vec<u8>) {
-            varint(field << 3, out);
-            varint(value, out);
-        }
-
-        fn string_field(field: u64, value: &str, out: &mut Vec<u8>) {
-            varint((field << 3) | 2, out);
-            varint(value.len() as u64, out);
-            out.extend_from_slice(value.as_bytes());
-        }
-
-        /// A protobuf frame: message id offset by 200, then the body.
-        fn protobuf(message_id: i32, body: &[u8]) -> Vec<u8> {
-            let mut frame = (message_id + 200).to_be_bytes().to_vec();
-            frame.extend_from_slice(body);
-            frame
-        }
-
-        async fn read_frame(socket: &mut TcpStream) -> Option<Vec<u8>> {
-            let len = socket.read_u32().await.ok()? as usize;
-            let mut frame = vec![0; len];
-            socket.read_exact(&mut frame).await.ok()?;
-            Some(frame)
-        }
-
-        async fn write_frame(socket: &mut TcpStream, frame: &[u8]) {
-            socket.write_u32(frame.len() as u32).await.expect("length");
-            socket.write_all(frame).await.expect("body");
-        }
-
-        /// Order id of a protobuf `PlaceOrderRequest` (field 1).
-        fn order_id(body: &[u8]) -> u64 {
-            assert_eq!(body[0], 0x08, "PlaceOrderRequest starts with its order id");
-            let mut value = 0_u64;
-            for (index, byte) in body[1..].iter().enumerate() {
-                value |= u64::from(byte & 0x7f) << (7 * index);
-                if byte & 0x80 == 0 {
-                    break;
-                }
-            }
-            value
-        }
-
-        fn message_field(field: u64, body: &[u8], out: &mut Vec<u8>) {
-            varint((field << 3) | 2, out);
-            varint(body.len() as u64, out);
-            out.extend_from_slice(body);
-        }
-
-        /// One order as IBKR lists it: order id, account, reference, quantity
-        /// and status, in the protobuf layout `ibapi` decodes.
-        fn listed_order(order_id: u64, status: &str, completed: bool) -> Vec<u8> {
-            let mut order = Vec::new();
-            int_field(2, order_id, &mut order);
-            string_field(6, "130", &mut order);
-            string_field(12, super::ACCOUNT, &mut order);
-            string_field(28, super::REFERENCE, &mut order);
-            let mut state = Vec::new();
-            string_field(1, status, &mut state);
-            let mut body = Vec::new();
-            if completed {
-                message_field(2, &order, &mut body);
-                message_field(3, &state, &mut body);
-            } else {
-                int_field(1, order_id, &mut body);
-                message_field(3, &order, &mut body);
-                message_field(4, &state, &mut body);
-            }
-            body
-        }
-
-        /// Start a server whose order snapshots list nothing.
-        pub(super) async fn answering_orders_with(code: u64, message: &'static str) -> String {
-            answering_orders_and_snapshots(code, message, None).await
-        }
-
-        /// Start the server; returns its address.
-        ///
-        /// `listed` is the status the last placed order has in
-        /// `reqAllOpenOrders`, or none to list no open orders.
-        pub(super) async fn answering_orders_and_snapshots(
-            code: u64,
-            message: &'static str,
-            listed: Option<&'static str>,
-        ) -> String {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            let address = listener.local_addr().expect("address").to_string();
-            tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("accept");
-                let mut prefix = [0_u8; 4];
-                socket.read_exact(&mut prefix).await.expect("API prefix");
-                read_frame(&mut socket).await.expect("version frame");
-                write_frame(
-                    &mut socket,
-                    b"225\x0020260930 19:33:16 America/New_York\x00",
-                )
-                .await;
-                read_frame(&mut socket).await.expect("start API frame");
-                let mut next_id = Vec::new();
-                int_field(1, 41, &mut next_id);
-                write_frame(&mut socket, &protobuf(9, &next_id)).await;
-                let mut accounts = Vec::new();
-                string_field(1, super::ACCOUNT, &mut accounts);
-                write_frame(&mut socket, &protobuf(15, &accounts)).await;
-                let mut placed = None;
-                while let Some(frame) = read_frame(&mut socket).await {
-                    match i32::from_be_bytes(frame[..4].try_into().expect("id")) - 200 {
-                        // PlaceOrder
-                        3 => {
-                            let id = order_id(&frame[4..]);
-                            placed = Some(id);
-                            let mut error = Vec::new();
-                            int_field(1, id, &mut error);
-                            int_field(3, code, &mut error);
-                            string_field(4, message, &mut error);
-                            write_frame(&mut socket, &protobuf(4, &error)).await;
-                        }
-                        // RequestAllOpenOrders: OpenOrder frames, then OpenOrderEnd.
-                        16 => {
-                            if let (Some(id), Some(status)) = (placed, listed) {
-                                write_frame(
-                                    &mut socket,
-                                    &protobuf(5, &listed_order(id, status, false)),
-                                )
-                                .await;
-                            }
-                            write_frame(&mut socket, &protobuf(53, &[])).await;
-                        }
-                        // RequestCompletedOrders: nothing completed, then CompletedOrdersEnd.
-                        99 => write_frame(&mut socket, &protobuf(102, &[])).await,
-                        _ => {}
-                    }
-                }
-            });
-            address
-        }
-    }
-
-    /// After the 399 ended the order's subscription, the bridge's own snapshot
-    /// reader must receive IBKR's `OpenOrder` for that order: the dropped
-    /// subscription releases its order channel, so `ibapi` routes the reply
-    /// to the shared `reqAllOpenOrders` reader instead.
-    #[tokio::test]
-    async fn read_back_after_a_held_order_reaches_the_snapshot_reader() {
-        let address =
-            fake_tws::answering_orders_and_snapshots(399, HELD_UNTIL_OPEN, Some("PreSubmitted"))
-                .await;
-        let client = Arc::new(Client::connect(&address, 17_654).await.expect("connect"));
-        let contract = ibapi::contracts::Contract::stock("SPY").build();
-        let order = ibapi::orders::Order {
-            action: ibapi::orders::Action::Sell,
-            total_quantity: 130.0,
-            order_type: "MKT".to_string(),
-            account: ACCOUNT.to_string(),
-            order_ref: REFERENCE.to_string(),
-            ..Default::default()
-        };
-        let events = client
-            .place_order(ORDER_ID, &contract, &order)
-            .await
-            .expect("sent");
-        let response = single_order_outcome(
-            events,
-            submitted(),
-            OutcomeDeadlines {
-                acknowledgement: Duration::from_secs(2),
-                follow_up: Duration::from_secs(3),
-            },
-            || read_provider_orders(&client),
-        )
-        .await;
-        assert!(response.ok, "{}", response.message);
-        assert_eq!(response.status, "resting");
-        assert_eq!(
-            response.message,
-            "IBKR order is working (41). IBKR warning 399: Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern."
-        );
-    }
-
-    /// Reproduces the owner's 2026-09-30 report against the real `ibapi`
-    /// routing: a 399 for the order arrives as a stream error that ends the
-    /// order's subscription, and the outcome is recovered from order state.
-    #[tokio::test]
-    async fn ibapi_delivers_held_until_open_as_a_stream_ending_error() {
-        let address = fake_tws::answering_orders_with(399, HELD_UNTIL_OPEN).await;
-        let client = Client::connect(&address, 17_654).await.expect("connect");
-        let contract = ibapi::contracts::Contract::stock("SPY").build();
-        let order = ibapi::orders::Order {
-            action: ibapi::orders::Action::Sell,
-            total_quantity: 130.0,
-            order_type: "MKT".to_string(),
-            account: ACCOUNT.to_string(),
-            order_ref: REFERENCE.to_string(),
-            ..Default::default()
-        };
-
-        let mut raw = client
-            .place_order(ORDER_ID, &contract, &order)
-            .await
-            .expect("sent");
-        match tokio::time::timeout(Duration::from_secs(5), raw.next()).await {
-            Ok(Some(Err(ibapi::Error::Notice(notice)))) => assert_eq!(notice.code, 399),
-            other => panic!("expected a 399 stream error, got {other:?}"),
-        }
-        assert!(
-            raw.next().await.is_none(),
-            "ibapi ends the stream after the error"
-        );
-        drop(raw);
-
-        let events = client
-            .place_order(ORDER_ID + 1, &contract, &order)
-            .await
-            .expect("sent");
-        let response = single_order_outcome(
-            events,
-            SubmittedOrder {
-                order_id: ORDER_ID + 1,
-                ..submitted()
-            },
-            deadlines(),
-            || async { Ok(open(provider_order(OrderStatusKind::PreSubmitted, 0.0, ""))) },
-        )
-        .await;
-        assert!(response.ok, "{}", response.message);
-        assert_eq!(response.status, "resting");
-        assert!(response.message.contains("IBKR warning 399: Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern."));
-    }
-}
+#[cfg(feature = "sim")]
+pub(crate) mod sim;

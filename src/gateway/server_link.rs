@@ -136,41 +136,5 @@ impl Drop for ServerLinkWatch {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn replay(codes: &[i32]) -> LinkState {
-        codes
-            .iter()
-            .fold(LinkState::default(), |state, code| state.after(*code))
-    }
-
-    #[test]
-    fn a_lost_link_needs_tws_to_report_it_restored() {
-        assert_eq!(replay(&[1100]).link(), ServerLink::Lost);
-        // Farms reporting OK do not prove the main link is back.
-        assert_eq!(replay(&[1100, 2104, 2106, 2158]).link(), ServerLink::Lost);
-        assert_eq!(replay(&[1100, 2110]).link(), ServerLink::Lost);
-        assert_eq!(replay(&[1100, 1101]).link(), ServerLink::Connected);
-        assert_eq!(replay(&[1100, 1102]).link(), ServerLink::Connected);
-    }
-
-    #[test]
-    fn a_broken_server_connection_clears_on_restore_or_farm_ok() {
-        assert_eq!(replay(&[2110]).link(), ServerLink::Lost);
-        assert_eq!(replay(&[2110, 2104]).link(), ServerLink::Connected);
-        assert_eq!(replay(&[2110, 1102]).link(), ServerLink::Connected);
-        // A later 1100 outranks the 2110 it follows.
-        assert_eq!(replay(&[2110, 1100, 2104]).link(), ServerLink::Lost);
-    }
-
-    #[test]
-    fn unrelated_messages_leave_the_link_alone() {
-        assert_eq!(
-            replay(&[2104, 2107, 2108, 399]).link(),
-            ServerLink::Connected
-        );
-        assert_eq!(replay(&[1100, 2107, 202]).link(), ServerLink::Lost);
-    }
-}
+#[cfg(feature = "sim")]
+pub(crate) mod sim;

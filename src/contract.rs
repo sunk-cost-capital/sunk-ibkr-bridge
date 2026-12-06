@@ -137,6 +137,10 @@ pub struct OptionChainRequest {
     pub symbol: String,
     /// Maximum nearby strikes to fetch for each option side.
     pub max_strikes_per_side: usize,
+    /// Expiry to load, as `YYYY-MM-DD`, from a chain's `expirations`; the
+    /// nearest listed expiry when absent. Bridges before 0.7.0 refuse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<String>,
 }
 
 /// One price tier from IBKR contract increment rules.
@@ -211,7 +215,12 @@ pub struct OptionChainResponse {
     pub underlying_symbol: String,
     /// Underlying price used to select nearby strikes.
     pub underlying_price: f64,
-    /// Normalized option definitions and quotes.
+    /// Every listed, unexpired expiry of the chain, as `YYYY-MM-DD`, nearest
+    /// first; any of them can be requested as `expiry`.
+    ///
+    /// Empty when IBKR reports no SMART-routable option chain for the equity.
+    pub expirations: Vec<String>,
+    /// Normalized option definitions and quotes, all of one expiry.
     ///
     /// Empty when IBKR reports no SMART-routable option chain for the equity.
     pub contracts: Vec<OptionContract>,
@@ -320,6 +329,36 @@ pub struct StockQuote {
     /// tell the two apart; deserializing such a quote yields an empty list.
     #[serde(default)]
     pub price_increment_rules: Vec<PriceIncrementRule>,
+}
+
+/// Request for one live IBKR regulatory snapshot of a stock's top of book.
+///
+/// The web app prices a protected market order from it when the stock's
+/// streaming quote is delayed, which is what an account without a streaming
+/// subscription for the listing receives. IBKR bills USD 0.01 per snapshot.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StockQuoteSnapshotRequest {
+    /// Browser bridge protocol version.
+    pub version: u8,
+    /// Equity or ETF ticker.
+    pub symbol: String,
+    /// Known IBKR contract identifier, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conid: Option<i64>,
+}
+
+/// One live stock quote taken for a [`StockQuoteSnapshotRequest`].
+///
+/// The quote is always `live` and carries the contract's tick rules; a
+/// snapshot IBKR refuses or answers with delayed data is an error instead.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StockQuoteSnapshotResponse {
+    /// Browser bridge protocol version.
+    pub version: u8,
+    /// The snapshot's quote.
+    pub quote: StockQuote,
 }
 
 impl StockQuote {
@@ -716,7 +755,8 @@ pub enum ProtectionStatus {
     Pending,
     /// IBKR rejected or cancelled the child, so the position may be unprotected.
     Rejected,
-    /// IBKR did not report a definitive child state before the deadline.
+    /// IBKR did not report a definitive child state before the deadline, or
+    /// the child already executed and no longer protects the position.
     Unknown,
 }
 
@@ -780,6 +820,40 @@ pub struct LinkedExitOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Normalized status of an [`OrderResponse`], serialized in lowercase.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderOutcomeStatus {
+    /// IBKR filled the order completely.
+    Filled,
+    /// IBKR acknowledged the order, or executed part of it, without
+    /// confirming that it rests or filled completely.
+    Accepted,
+    /// IBKR is working the order.
+    Resting,
+    /// IBKR rejected the order, or it ended without an execution.
+    Rejected,
+    /// IBKR confirmed a requested cancellation.
+    Cancelled,
+    /// The provider outcome is unknown; the account stays blocked until the
+    /// order is reconciled.
+    Indeterminate,
+}
+
+impl OrderOutcomeStatus {
+    /// The status as it is serialized on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Filled => "filled",
+            Self::Accepted => "accepted",
+            Self::Resting => "resting",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+}
+
 /// Normalized IBKR order outcome.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -791,7 +865,7 @@ pub struct OrderResponse {
     /// Whether IBKR returned a complete success acknowledgement.
     pub ok: bool,
     /// Normalized provider or reconciliation status.
-    pub status: String,
+    pub status: OrderOutcomeStatus,
     /// Human-readable outcome detail.
     pub message: String,
     /// Selected IBKR account.
@@ -816,6 +890,44 @@ pub struct OrderResponse {
     /// never send `reduceOnly`, so they never receive this field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit: Option<LinkedExitOutcome>,
+}
+
+/// IBKR's what-if estimate for one order, which is never placed.
+///
+/// IB Gateway checks the order as if it were sent and returns its
+/// commission and its effect on the account's margin. Each amount is absent
+/// when IBKR left it unset, which it does for a figure it cannot compute
+/// (for example the commission of an order it would reject). Margin values
+/// are for regular trading hours.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderPreviewResponse {
+    /// Browser bridge protocol version.
+    pub version: u8,
+    /// IBKR account the order was checked against.
+    pub account_ref: String,
+    /// Estimated commission, when IBKR knows it exactly.
+    pub commission: Option<f64>,
+    /// Low end of the commission estimate.
+    pub min_commission: Option<f64>,
+    /// High end of the commission estimate.
+    pub max_commission: Option<f64>,
+    /// Currency of the commission figures.
+    pub commission_currency: Option<String>,
+    /// Change in the account's initial margin if the order filled.
+    pub initial_margin_change: Option<f64>,
+    /// Account initial margin after the order.
+    pub initial_margin_after: Option<f64>,
+    /// Change in the account's maintenance margin if the order filled.
+    pub maintenance_margin_change: Option<f64>,
+    /// Account maintenance margin after the order.
+    pub maintenance_margin_after: Option<f64>,
+    /// Account equity with loan value after the order.
+    pub equity_with_loan_after: Option<f64>,
+    /// Currency of the margin and equity figures.
+    pub margin_currency: Option<String>,
+    /// Warning IBKR attached to the check, such as a margin shortfall.
+    pub warning: Option<String>,
 }
 
 /// Request to reconcile one earlier order submission by its exact order reference.
@@ -1314,725 +1426,5 @@ pub(crate) struct ErrorBody {
     pub(crate) message: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::Value;
-
-    #[test]
-    fn candle_stream_provenance_round_trips_without_changing_historical_payloads() {
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        let historical = fixture["candleEvent"]["candle"].clone();
-        let candle: Candle = serde_json::from_value(historical.clone()).unwrap();
-        assert_eq!(candle.is_snapshot, None);
-        assert_eq!(serde_json::to_value(&candle).unwrap(), historical);
-
-        for is_snapshot in [true, false] {
-            let event = StreamEvent::Candle {
-                version: PROTOCOL_VERSION,
-                candle: Candle {
-                    is_snapshot: Some(is_snapshot),
-                    ..candle.clone()
-                },
-            };
-            let serialized = serde_json::to_value(event).unwrap();
-            assert_eq!(serialized["candle"]["isSnapshot"], is_snapshot);
-            let parsed: Candle = serde_json::from_value(serialized["candle"].clone()).unwrap();
-            assert_eq!(parsed.is_snapshot, Some(is_snapshot));
-        }
-    }
-
-    #[test]
-    fn stock_quote_contract_round_trips_the_shared_fixtures() {
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        let stream: StreamRequest =
-            serde_json::from_value(fixture["stockQuoteStreamRequest"].clone())
-                .expect("stock quote stream fixture");
-        assert_eq!(stream.version(), PROTOCOL_VERSION);
-        assert_eq!(
-            serde_json::to_value(&stream).unwrap(),
-            fixture["stockQuoteStreamRequest"]
-        );
-
-        let quote: StockQuote = serde_json::from_value(fixture["stockQuoteEvent"]["quote"].clone())
-            .expect("stock quote event fixture");
-        assert_eq!(quote.data_type, QuoteDataType::Live);
-        assert_eq!(
-            quote.price_increment_rules,
-            vec![PriceIncrementRule {
-                lower_edge: 0.0,
-                increment: 0.01,
-            }]
-        );
-        // Unknown rules are an empty list, never an omitted key: clients
-        // read an omitted key as a runtime that never reports them.
-        let without_rules = StockQuote {
-            price_increment_rules: Vec::new(),
-            ..quote.clone()
-        };
-        assert_eq!(
-            serde_json::to_value(&without_rules).unwrap()["priceIncrementRules"],
-            serde_json::json!([])
-        );
-        // A quote from a runtime that never reports them still parses.
-        let mut older = fixture["stockQuoteEvent"]["quote"].clone();
-        older
-            .as_object_mut()
-            .expect("quote object")
-            .remove("priceIncrementRules");
-        let older: StockQuote = serde_json::from_value(older).expect("older quote");
-        assert!(older.price_increment_rules.is_empty());
-        let event = StreamEvent::StockQuote {
-            version: PROTOCOL_VERSION,
-            quote,
-        };
-        assert_eq!(
-            serde_json::to_value(event).unwrap(),
-            fixture["stockQuoteEvent"]
-        );
-    }
-
-    #[test]
-    fn order_event_contract_round_trips_the_shared_fixtures() {
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        let stream: StreamRequest =
-            serde_json::from_value(fixture["orderEventsStreamRequest"].clone())
-                .expect("order events stream fixture");
-        assert_eq!(stream.version(), PROTOCOL_VERSION);
-        assert!(matches!(
-            &stream,
-            StreamRequest::OrderEvents { account_ref: Some(account), .. } if account == "U1234567"
-        ));
-        assert_eq!(
-            serde_json::to_value(&stream).unwrap(),
-            fixture["orderEventsStreamRequest"]
-        );
-
-        for (key, kind) in [
-            ("orderStatusEvent", "status"),
-            ("orderExecutionEvent", "execution"),
-        ] {
-            let order: IbkrOrderEvent = serde_json::from_value(fixture[key]["order"].clone())
-                .unwrap_or_else(|error| panic!("{key} fixture: {error}"));
-            assert_eq!(order.account_ref(), "U1234567");
-            assert_eq!(serde_json::to_value(&order).unwrap()["kind"], kind);
-            let event = StreamEvent::OrderEvent {
-                version: PROTOCOL_VERSION,
-                order,
-            };
-            assert_eq!(serde_json::to_value(event).unwrap(), fixture[key]);
-        }
-    }
-
-    #[test]
-    fn order_events_reject_unknown_fields() {
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        let mut request = fixture["orderEventsStreamRequest"].clone();
-        request["symbol"] = Value::from("SPY");
-        assert!(serde_json::from_value::<StreamRequest>(request).is_err());
-        let mut order = fixture["orderExecutionEvent"]["order"].clone();
-        order["secret"] = Value::from("x");
-        assert!(serde_json::from_value::<IbkrOrderEvent>(order).is_err());
-    }
-
-    #[test]
-    fn a_v3_bridge_without_order_events_rejects_them_as_the_fixture_shows() {
-        // The 0.3.0 bridge's stream request had no `order_events` variant; its
-        // serde error is what the web app recognises as an outdated bridge.
-        #[derive(Debug, Deserialize)]
-        #[serde(
-            tag = "operation",
-            rename_all = "snake_case",
-            rename_all_fields = "camelCase",
-            deny_unknown_fields
-        )]
-        #[allow(dead_code)]
-        enum ReleasedStreamRequest {
-            AccountBalance {
-                version: u8,
-                account_ref: Option<String>,
-            },
-            Candles {
-                version: u8,
-                symbol: String,
-                conid: Option<i64>,
-                timeframe: String,
-            },
-            StockQuote {
-                version: u8,
-                symbol: String,
-                conid: Option<i64>,
-            },
-        }
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        // The web app sends `operation` first (`JSON.stringify` keeps key order).
-        let request = r#"{"operation":"order_events","version":3,"accountRef":"U1234567"}"#;
-        assert_eq!(
-            serde_json::from_str::<Value>(request).unwrap(),
-            fixture["orderEventsStreamRequest"]
-        );
-        let error = serde_json::from_str::<ReleasedStreamRequest>(request).unwrap_err();
-        let message =
-            format!("WebSocket JSON does not match the v{PROTOCOL_VERSION} contract: {error}");
-        assert_eq!(
-            Value::from(message),
-            fixture["orderEventsOutdatedBridgeError"]["error"]["message"]
-        );
-    }
-
-    #[test]
-    fn stock_quote_data_types_use_snake_case_wire_names() {
-        for (data_type, wire) in [
-            (QuoteDataType::Live, "live"),
-            (QuoteDataType::Frozen, "frozen"),
-            (QuoteDataType::Delayed, "delayed"),
-            (QuoteDataType::DelayedFrozen, "delayed_frozen"),
-        ] {
-            assert_eq!(serde_json::to_value(data_type).unwrap(), wire);
-        }
-    }
-
-    #[test]
-    fn stock_quote_age_is_measured_from_the_latest_update_and_never_negative() {
-        let quote = StockQuote {
-            symbol: "SPY".to_string(),
-            conid: 756_733,
-            currency: "USD".to_string(),
-            bid: Some(650.2),
-            ask: Some(650.25),
-            last: None,
-            previous_close: None,
-            data_type: QuoteDataType::Live,
-            updated_at_ms: 10_000,
-            last_trade_at_ms: None,
-            price_increment_rules: Vec::new(),
-        };
-        assert_eq!(quote.age_ms(12_500), 2_500);
-        assert_eq!(quote.age_ms(9_000), 0);
-    }
-
-    #[test]
-    fn gateway_detection_carries_every_managed_account() {
-        let value = serde_json::to_value(GatewayDetection::Connected {
-            message: "connected".to_string(),
-            accounts: vec!["U1234567".to_string(), "U7654321".to_string()],
-        })
-        .expect("serialize detection");
-        assert_eq!(value["accounts"][0], "U1234567");
-        assert_eq!(value["accounts"][1], "U7654321");
-    }
-
-    #[test]
-    fn gateway_detection_omits_an_empty_account_list() {
-        let value = serde_json::to_value(GatewayDetection::Connected {
-            message: "connected".to_string(),
-            accounts: Vec::new(),
-        })
-        .expect("serialize detection");
-        assert_eq!(value.get("accounts"), None);
-    }
-
-    #[test]
-    fn gateway_detection_serializes_only_a_usable_connection() {
-        let value = serde_json::to_value(GatewayDetection::Connected {
-            message: "connected".to_string(),
-            accounts: vec!["U1234567".to_string()],
-        })
-        .expect("serialize detection");
-        assert_eq!(value["status"], "connected");
-        assert_eq!(value.get("authenticated"), None);
-    }
-
-    #[test]
-    fn shared_bracket_fixtures_match_rust_contract() {
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        let request: OrderRequest = serde_json::from_value(fixture["bracketOrderRequest"].clone())
-            .expect("bracket order request fixture");
-        let protection = request.protection.as_ref().expect("fixture protection");
-        assert_eq!(
-            protection.take_profit.as_ref().map(|leg| leg.price),
-            Some(700.0)
-        );
-        assert_eq!(
-            protection.stop_loss.as_ref().map(|leg| leg.price),
-            Some(620.0)
-        );
-        assert_eq!(
-            serde_json::to_value(&request).unwrap(),
-            fixture["bracketOrderRequest"]
-        );
-
-        let leg =
-            |kind, customer_order_id: &str, order_id: &str, price, status| ProtectionLegOutcome {
-                kind,
-                customer_order_id: customer_order_id.to_string(),
-                order_id: Some(order_id.to_string()),
-                price,
-                status,
-            };
-        let response = OrderResponse {
-            version: PROTOCOL_VERSION,
-            provider: "ibkr",
-            ok: true,
-            status: "filled".to_string(),
-            message: "IBKR order filled (100)".to_string(),
-            account_ref: Some("U1234567".to_string()),
-            order_id: Some("100".to_string()),
-            customer_order_id: Some("sunk-0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21".to_string()),
-            protection: Some(ProtectionOutcome {
-                status: ProtectionStatus::Rejected,
-                message: "IBKR accepted the order but rejected the stop loss at 620 (Order rejected). The position may be unprotected; check IBKR open orders".to_string(),
-                legs: vec![
-                    leg(
-                        ProtectionLegKind::TakeProfit,
-                        "sunk-1b2c3d4e-5f60-4a71-8b92-a3b4c5d6e7f8",
-                        "101",
-                        700.0,
-                        ProtectionStatus::Attached,
-                    ),
-                    leg(
-                        ProtectionLegKind::StopLoss,
-                        "sunk-2c3d4e5f-6071-4b82-9ca3-b4c5d6e7f809",
-                        "102",
-                        620.0,
-                        ProtectionStatus::Rejected,
-                    ),
-                ],
-            }),
-            exit: None,
-        };
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            fixture["bracketOrderResponse"]
-        );
-    }
-
-    #[test]
-    fn shared_linked_exit_fixtures_match_rust_contract() {
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        let request: OrderRequest =
-            serde_json::from_value(fixture["linkedExitOrderRequest"].clone())
-                .expect("linked exit request fixture");
-        assert!(request.reduce_only);
-        assert_eq!(request.quantity, Some(10.0));
-        assert_eq!(request.protection, None);
-        assert_eq!(
-            serde_json::to_value(&request).unwrap(),
-            fixture["linkedExitOrderRequest"]
-        );
-
-        let group = "oca-sunk-0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21";
-        let response = OrderResponse {
-            version: PROTOCOL_VERSION,
-            provider: "ibkr",
-            ok: true,
-            status: "resting".to_string(),
-            message: format!(
-                "IBKR order is working (105). Linked with 1 exit order in IBKR OCA group {group}"
-            ),
-            account_ref: Some("U1234567".to_string()),
-            order_id: Some("105".to_string()),
-            customer_order_id: Some(request.customer_order_id.clone()),
-            protection: None,
-            exit: Some(LinkedExitOutcome {
-                oca_group: group.to_string(),
-                quantity: 10.0,
-                position_quantity: 10.0,
-                linked_order_ids: vec!["104".to_string()],
-                relinked: vec![RelinkedOrder {
-                    from_order_id: "88".to_string(),
-                    to_order_id: "104".to_string(),
-                }],
-                warnings: Vec::new(),
-            }),
-        };
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            fixture["linkedExitOrderResponse"]
-        );
-
-        // Every release before 0.4.0 refuses the flag with this exact envelope
-        // before any Gateway access; the web app keys its fallback on it.
-        let outdated = ErrorEnvelope {
-            version: PROTOCOL_VERSION,
-            error: ErrorBody {
-                code: "invalid_request",
-                message: "IBKR does not support reduce-only or post-only orders".to_string(),
-            },
-        };
-        assert_eq!(
-            serde_json::to_value(outdated).unwrap(),
-            fixture["linkedExitOutdatedBridgeError"]
-        );
-    }
-
-    #[test]
-    fn shared_order_type_fixtures_match_rust_contract() {
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        let round_trip = |name: &str| {
-            let request: OrderRequest = serde_json::from_value(fixture[name].clone())
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(
-                serde_json::to_value(&request).unwrap(),
-                fixture[name],
-                "{name}"
-            );
-            request
-        };
-
-        let trailing = round_trip("advancedOrderRequest");
-        assert_eq!(
-            OrderType::parse(&trailing.order_type),
-            Some(OrderType::TrailingStopLimit)
-        );
-        assert_eq!(trailing.trailing_percent, Some(2.5));
-        assert_eq!(trailing.limit_offset, Some(0.25));
-        assert!(trailing.outside_rth);
-        assert_eq!(trailing.algo, None);
-
-        let protected = round_trip("protectedMarketOrderRequest");
-        assert_eq!(
-            OrderType::parse(&protected.order_type),
-            Some(OrderType::Limit)
-        );
-        assert_eq!(protected.time_in_force, "day");
-        assert!(protected.outside_rth);
-        assert_eq!(
-            protected.algo,
-            Some(OrderAlgo {
-                strategy: AlgoStrategy::Adaptive,
-                priority: AdaptivePriority::Normal,
-            })
-        );
-
-        let on_open = round_trip("marketOnOpenOrderRequest");
-        assert_eq!(
-            OrderType::parse(&on_open.order_type),
-            Some(OrderType::MarketOnOpen)
-        );
-        assert!(!on_open.outside_rth);
-
-        // Absent flags stay absent, so a plain order is byte-for-byte what
-        // bridges before 0.5.0 accept.
-        let plain = round_trip("orderRequest");
-        let plain = serde_json::to_value(plain).unwrap();
-        for field in ["trailingPercent", "limitOffset", "outsideRth", "algo"] {
-            assert_eq!(plain.get(field), None, "{field}");
-        }
-
-        // What bridges before 0.5.0 answer for the new types and fields,
-        // before any Gateway access. The web app keys its update message on
-        // these texts.
-        let outdated = |name: &str, message: &str| {
-            assert_eq!(fixture[name]["version"], PROTOCOL_VERSION);
-            assert_eq!(fixture[name]["error"]["code"], "invalid_request");
-            let text = fixture[name]["error"]["message"].as_str().expect("message");
-            assert!(text.starts_with(message), "{name}: {text}");
-        };
-        outdated(
-            "orderTypeOutdatedBridgeError",
-            "orderType must be market, limit, or stop_market",
-        );
-        outdated(
-            "orderFieldOutdatedBridgeError",
-            &format!(
-                "request JSON does not match the v{PROTOCOL_VERSION} contract: unknown field `outsideRth`"
-            ),
-        );
-        outdated(
-            "timeInForceOutdatedBridgeError",
-            "unsupported IBKR timeInForce",
-        );
-    }
-
-    #[test]
-    fn shared_v2_fixtures_match_rust_requests() {
-        let fixture: Value = serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-            .expect("valid shared contract fixture");
-        let probe: ProbeRequest =
-            serde_json::from_value(fixture["probeRequest"].clone()).expect("probe request fixture");
-        let detection: DetectionRequest =
-            serde_json::from_value(fixture["detectionRequest"].clone())
-                .expect("detection request fixture");
-        let candles: CandleRequest = serde_json::from_value(fixture["candleRequest"].clone())
-            .expect("candle request fixture");
-        let options: OptionChainRequest =
-            serde_json::from_value(fixture["optionChainRequest"].clone())
-                .expect("option-chain request fixture");
-        let order: OrderRequest =
-            serde_json::from_value(fixture["orderRequest"].clone()).expect("order request fixture");
-        let account_state: AccountStateRequest =
-            serde_json::from_value(fixture["accountStateRequest"].clone())
-                .expect("account-state request fixture");
-        let cancel_order: CancelOrderRequest =
-            serde_json::from_value(fixture["cancelOrderRequest"].clone())
-                .expect("cancel-order request fixture");
-        let reconcile_order: ReconcileOrderRequest =
-            serde_json::from_value(fixture["reconcileOrderRequest"].clone())
-                .expect("reconcile-order request fixture");
-        let reconcile_response: ReconcileOrderResponse =
-            serde_json::from_value(fixture["reconcileOrderResponse"].clone())
-                .expect("reconcile-order response fixture");
-        assert!(reconcile_response.state.is_found());
-        let balance_stream: StreamRequest =
-            serde_json::from_value(fixture["accountBalanceStreamRequest"].clone())
-                .expect("account balance stream fixture");
-        let candle_stream: StreamRequest =
-            serde_json::from_value(fixture["candleStreamRequest"].clone())
-                .expect("candle stream fixture");
-        let candles_response: CandleResponse =
-            serde_json::from_value(fixture["candleResponse"].clone())
-                .expect("candle response fixture");
-        let option_response: OptionChainResponse =
-            serde_json::from_value(fixture["optionChainResponse"].clone())
-                .expect("option-chain response fixture");
-        let option_quote: OptionQuoteRequest =
-            serde_json::from_value(fixture["optionQuoteRequest"].clone())
-                .expect("option-quote request fixture");
-        let option_quote_response: OptionQuoteResponse =
-            serde_json::from_value(fixture["optionQuoteResponse"].clone())
-                .expect("option-quote response fixture");
-        assert_eq!(option_quote.version, PROTOCOL_VERSION);
-        assert_eq!(option_quote_response.version, PROTOCOL_VERSION);
-        assert_eq!(
-            serde_json::to_value(option_quote).unwrap(),
-            fixture["optionQuoteRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(option_quote_response).unwrap(),
-            fixture["optionQuoteResponse"]
-        );
-        let detection_response: DetectionResponse =
-            serde_json::from_value(fixture["detectionResponse"].clone())
-                .expect("detection response fixture");
-        assert_eq!(probe.version, PROTOCOL_VERSION);
-        assert_eq!(detection.version, PROTOCOL_VERSION);
-        assert_eq!(candles.version, PROTOCOL_VERSION);
-        assert_eq!(options.version, PROTOCOL_VERSION);
-        assert_eq!(order.version, PROTOCOL_VERSION);
-        assert_eq!(account_state.version, PROTOCOL_VERSION);
-        assert_eq!(cancel_order.version, PROTOCOL_VERSION);
-        assert_eq!(balance_stream.version(), PROTOCOL_VERSION);
-        assert_eq!(candle_stream.version(), PROTOCOL_VERSION);
-        assert_eq!(detection_response.version, PROTOCOL_VERSION);
-        assert_eq!(
-            serde_json::to_value(probe).unwrap(),
-            fixture["probeRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(detection).unwrap(),
-            fixture["detectionRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(candles).unwrap(),
-            fixture["candleRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(options).unwrap(),
-            fixture["optionChainRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(order).unwrap(),
-            fixture["orderRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(account_state).unwrap(),
-            fixture["accountStateRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(cancel_order).unwrap(),
-            fixture["cancelOrderRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(reconcile_order).unwrap(),
-            fixture["reconcileOrderRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(reconcile_response).unwrap(),
-            fixture["reconcileOrderResponse"]
-        );
-        assert_eq!(
-            serde_json::to_value(balance_stream).unwrap(),
-            fixture["accountBalanceStreamRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(candle_stream).unwrap(),
-            fixture["candleStreamRequest"]
-        );
-        assert_eq!(
-            serde_json::to_value(detection_response).unwrap(),
-            fixture["detectionResponse"]
-        );
-        assert_eq!(
-            serde_json::to_value(candles_response).unwrap(),
-            fixture["candleResponse"]
-        );
-        assert_eq!(
-            serde_json::to_value(option_response).unwrap(),
-            fixture["optionChainResponse"]
-        );
-        let probe_response = ProbeResponse {
-            version: PROTOCOL_VERSION,
-            provider: "ibkr",
-            ok: true,
-            status: "connected".to_string(),
-            message: "IB Gateway TWS API is connected".to_string(),
-            account_ref: Some("U1234567".to_string()),
-        };
-        let order_response = OrderResponse {
-            version: PROTOCOL_VERSION,
-            provider: "ibkr",
-            ok: true,
-            status: "accepted".to_string(),
-            message: "IBKR order accepted (12345)".to_string(),
-            account_ref: Some("U1234567".to_string()),
-            order_id: Some("12345".to_string()),
-            customer_order_id: Some("sunk-0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21".to_string()),
-            protection: None,
-            exit: None,
-        };
-        let cancel_order_response = OrderResponse {
-            version: PROTOCOL_VERSION,
-            provider: "ibkr",
-            ok: true,
-            status: "cancelled".to_string(),
-            message: "IBKR confirmed the order cancellation".to_string(),
-            account_ref: Some("U1234567".to_string()),
-            order_id: Some("12345".to_string()),
-            customer_order_id: None,
-            protection: None,
-            exit: None,
-        };
-        let account_state_response = AccountStateResponse {
-            version: PROTOCOL_VERSION,
-            provider: "ibkr",
-            account_ref: "U1234567".to_string(),
-            positions: vec![AccountPosition {
-                account_ref: "U1234567".to_string(),
-                contract_id: 756733,
-                symbol: "SPY".to_string(),
-                local_symbol: "SPY".to_string(),
-                instrument_kind: Some(InstrumentKind::Stock),
-                size: 1.25,
-                average_price: 650.25,
-                multiplier: 1.0,
-            }],
-            orders: vec![AccountOpenOrder {
-                account_ref: "U1234567".to_string(),
-                order_id: 12345,
-                contract_id: 756733,
-                symbol: "SPY".to_string(),
-                instrument_kind: Some(InstrumentKind::Stock),
-                side: "sell".to_string(),
-                quantity: 1.25,
-                price: Some(675.0),
-                trigger_price: None,
-                status: "Submitted".to_string(),
-                order_type: Some(OrderType::Limit),
-                time_in_force: Some("gtc".to_string()),
-                outside_rth: false,
-                algo: None,
-                oca_group: Some("oca-sunk-0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21".to_string()),
-                parent_id: None,
-                filled_quantity: None,
-            }],
-            server_link: ServerLink::Connected,
-        };
-        let error_response = ErrorEnvelope {
-            version: PROTOCOL_VERSION,
-            error: ErrorBody {
-                code: "gateway_unavailable",
-                message: "IB Gateway is unavailable".to_string(),
-            },
-        };
-        assert_eq!(
-            serde_json::to_value(probe_response).unwrap(),
-            fixture["probeResponse"]
-        );
-        assert_eq!(
-            serde_json::to_value(order_response).unwrap(),
-            fixture["orderResponse"]
-        );
-        assert_eq!(
-            serde_json::to_value(cancel_order_response).unwrap(),
-            fixture["cancelOrderResponse"]
-        );
-        assert_eq!(
-            serde_json::to_value(account_state_response).unwrap(),
-            fixture["accountStateResponse"]
-        );
-        assert_eq!(
-            serde_json::to_value(error_response).unwrap(),
-            fixture["errorResponse"]
-        );
-        let ready_event = StreamEvent::Ready {
-            version: PROTOCOL_VERSION,
-            operation: "account_balance",
-        };
-        let account_balance_event = StreamEvent::AccountBalance {
-            version: PROTOCOL_VERSION,
-            update: AccountBalanceUpdate {
-                provider: "ibkr",
-                ok: true,
-                status: "available",
-                message: "IBKR account summary is available".to_string(),
-                account_ref: Some("U1234567".to_string()),
-                balance_usd: Some(1250.5),
-                unit: "USD",
-                summary: Some(AccountValueSummary {
-                    net_liquidation_usd: Some(1250.5),
-                    total_cash_usd: Some(400.25),
-                    available_funds_usd: Some(380.0),
-                    gross_position_value_usd: Some(850.25),
-                    native_currency: Some("USD".to_string()),
-                    native_net_liquidation: Some(1250.5),
-                    fx_rate_to_usd: Some(1.0),
-                }),
-            },
-        };
-        let candle_event = StreamEvent::Candle {
-            version: PROTOCOL_VERSION,
-            candle: Candle {
-                timestamp: 1_784_912_400_000,
-                open: 650.1,
-                high: 651.5,
-                low: 649.75,
-                close: 651.25,
-                volume: 125_000.0,
-                confirmed: false,
-                is_snapshot: None,
-            },
-        };
-        let stream_error_event = StreamEvent::Error {
-            version: PROTOCOL_VERSION,
-            error: ErrorBody {
-                code: "gateway_unavailable",
-                message: "IB Gateway is unavailable".to_string(),
-            },
-        };
-        assert_eq!(
-            serde_json::to_value(ready_event).unwrap(),
-            fixture["readyEvent"]
-        );
-        assert_eq!(
-            serde_json::to_value(account_balance_event).unwrap(),
-            fixture["accountBalanceEvent"]
-        );
-        assert_eq!(
-            serde_json::to_value(candle_event).unwrap(),
-            fixture["candleEvent"]
-        );
-        assert_eq!(
-            serde_json::to_value(stream_error_event).unwrap(),
-            fixture["streamErrorEvent"]
-        );
-    }
-}
+#[cfg(feature = "sim")]
+pub(crate) mod sim;

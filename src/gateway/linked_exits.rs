@@ -1,8 +1,8 @@
 //! Linked exits: IBKR OCA groups that keep a position's exit orders from
 //! together closing more than the position.
 //!
-//! IBKR has no reduce-only attribute for stock or option orders (`ibapi`
-//! 3.3.0's `Order` has none; `open_close` is for institutional accounts
+//! IBKR has no reduce-only attribute for stock or option orders (`ibapi`'s
+//! `Order` has none; `open_close` is for institutional accounts
 //! only), so two independent full-size exits, such as a take profit and a
 //! stop loss, can both fill and open a reverse position. IBKR's tool for this
 //! is the one-cancels-all (OCA) group. Orders sharing an `ocaGroup` name with
@@ -36,16 +36,19 @@
 //! page (cancellation of one member cancels the group; cancellations are not
 //! guaranteed to reach the exchange before a fill).
 
-use super::order_messages::ORDER_FOLLOW_UP_TIMEOUT;
+use super::order_messages::{
+    ORDER_FOLLOW_UP_TIMEOUT, ORDER_SETTLE_GRACE, changes_on_arrival, may_be_working,
+};
 use super::{
     CancelOutcome, GatewayError, ORDER_ACKNOWLEDGEMENT_TIMEOUT, ORDER_SUBMISSION_TIMEOUT,
     OrderMessage, OrderSnapshot, OutcomeDeadlines, ProviderOrders, SubmittedOrder, build_order,
     cancel_indeterminate_response, cancel_response, classify_order_message, collect_order_snapshot,
-    confirm_cancel, indeterminate_response, read_position, read_provider_orders, send_cancel,
-    single_order_outcome,
+    confirm_cancel, indeterminate_response, normalize_last_trade_date, read_position,
+    read_provider_orders, send_cancel, single_order_outcome,
 };
 use crate::contract::{
-    LinkedExitOutcome, OrderRequest, OrderResponse, PROTOCOL_VERSION, RelinkedOrder,
+    LinkedExitOutcome, OrderOutcomeStatus, OrderRequest, OrderResponse, PROTOCOL_VERSION,
+    RelinkedOrder,
 };
 use futures::{Stream, StreamExt};
 use ibapi::contracts::Contract;
@@ -73,6 +76,12 @@ const QUANTITY_EPSILON: f64 = 1e-9;
 pub(super) const RELINKABLE_ORDER_TYPES: [&str; 3] = ["LMT", "STP", "STP LMT"];
 /// Pause between verification reads while cancellations settle.
 const VERIFY_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// How long a copy's stream may still report a status after a documented
+/// IBKR message, before the copy is read back from open orders instead.
+/// Copies are confirmed one after another inside the 3.5-second copies
+/// phase, so [`MAX_RELINKED_EXITS`] held copies must each fit a grace and a
+/// read-back.
+const COPY_STATUS_GRACE: Duration = Duration::from_millis(250);
 /// Longest message a linked-exit response carries. The web app's order
 /// journal stores at most 4,096 characters per message.
 const MAX_MESSAGE_CHARS: usize = 3_800;
@@ -163,20 +172,23 @@ pub(super) fn working_orders(open: &[OrderData], account: &str) -> Vec<WorkingOr
         // A snapshot can repeat an order; the latest report wins below.
         .rev()
         .filter(|order| seen.insert((order.order.client_id, order.order_id, order.order.perm_id)))
-        .filter(|order| {
-            order.order_state.status.is_active()
-                || order.order_state.status == OrderStatusKind::ApiPending
-        })
+        .filter(|order| may_be_working(&order.order_state.status))
         .map(|order| WorkingOrder {
             order_id: order.order_id,
             client_id: order.order.client_id,
             perm_id: order.order.perm_id,
             contract_id: order.contract.contract_id,
-            contract: order.contract.clone(),
+            contract: {
+                // A copy is placed with this contract, so its expiry must be
+                // in the form IBKR accepts back.
+                let mut contract = order.contract.clone();
+                normalize_last_trade_date(&mut contract);
+                contract
+            },
             parent_id: order.order.parent_id,
             sells: !matches!(order.order.action, Action::Buy),
             remaining: (order.order.total_quantity - order.order.filled_quantity.max(0.0)).max(0.0),
-            status: order.order_state.status,
+            status: order.order_state.status.clone(),
             order: order.order.clone(),
         })
         .collect::<Vec<_>>()
@@ -466,7 +478,7 @@ fn relinkable(exit: &WorkingOrder, position_quantity: f64) -> Result<(), String>
     }
     if !matches!(
         exit.order.tif,
-        TimeInForce::GoodTilCanceled | TimeInForce::Day
+        TimeInForce::GoodTillCanceled | TimeInForce::Day
     ) {
         return Err(format!(
             "exit order {name} has a time in force Sunk does not re-place ({}); cancel it in IBKR first",
@@ -698,63 +710,66 @@ where
     Fut: Future<Output = Result<Vec<OrderData>, super::GatewayError>>,
 {
     let mut needs_read = false;
-    let streamed = tokio::time::timeout_at(deadline, async {
-        while let Some(item) = events.next().await {
-            let (notice, ended) = match item {
-                Ok(SubscriptionItem::Data(event)) => match copy_event_outcome(order_id, &event) {
-                    Some(outcome) => return Some(outcome),
-                    None => continue,
-                },
-                Ok(SubscriptionItem::Notice(notice)) => (notice, false),
-                Err(ibapi::Error::Notice(notice)) => (notice, true),
-                Err(error) => {
-                    return Some(CopyOutcome::Unknown(format!(
-                        "the copy's event stream failed: {error}"
-                    )));
-                }
-            };
-            match classify_order_message(notice.code, &notice.message) {
-                OrderMessage::Rejected(text) => {
-                    return Some(CopyOutcome::Rejected(format!("[{}] {text}", notice.code)));
-                }
-                OrderMessage::FollowUp(note) if ended || note.is_cancellation() => {
-                    needs_read = true;
-                    if ended {
-                        return None;
-                    }
-                }
-                OrderMessage::FollowUp(_) => {}
-                OrderMessage::Unknown if ended => {
-                    return Some(CopyOutcome::Unknown(format!(
-                        "IBKR ended the copy's stream with [{}] {}",
-                        notice.code,
-                        super::order_messages::single_line(&notice.message)
-                    )));
-                }
-                OrderMessage::Unknown => {}
+    // A documented message that leaves the stream open (a 399 hold, for
+    // example) may be all IBKR says about the copy, so after one the stream
+    // only gets a short grace for a status; the rest of the deadline goes to
+    // reading the copy back.
+    let mut stream_deadline = deadline;
+    let streamed = loop {
+        let item = match tokio::time::timeout_at(stream_deadline, events.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) | Err(_) => break None,
+        };
+        let (notice, ended) = match item {
+            Ok(SubscriptionItem::Data(event)) => match copy_event_outcome(order_id, &event) {
+                Some(outcome) => break Some(outcome),
+                None => continue,
+            },
+            Ok(SubscriptionItem::Notice(notice)) => (notice, false),
+            Err(ibapi::Error::Notice(notice)) => (notice, true),
+            Err(error) => {
+                break Some(CopyOutcome::Unknown(format!(
+                    "the copy's event stream failed: {error}"
+                )));
             }
+        };
+        match classify_order_message(notice.code, &notice.message) {
+            OrderMessage::Rejected(text) => {
+                break Some(CopyOutcome::Rejected(format!("[{}] {text}", notice.code)));
+            }
+            OrderMessage::FollowUp(_) => {
+                needs_read = true;
+                if ended {
+                    break None;
+                }
+                stream_deadline = stream_deadline.min(Instant::now() + COPY_STATUS_GRACE);
+            }
+            OrderMessage::Unknown if ended => {
+                break Some(CopyOutcome::Unknown(format!(
+                    "IBKR ended the copy's stream with [{}] {}",
+                    notice.code,
+                    super::order_messages::single_line(&notice.message)
+                )));
+            }
+            OrderMessage::Unknown => {}
         }
-        None
-    })
-    .await;
+    };
     drop(events);
     match streamed {
-        Ok(Some(outcome)) => return outcome,
-        Ok(None) | Err(_) if !needs_read => {
+        Some(outcome) => return outcome,
+        None if !needs_read => {
             return CopyOutcome::Unknown(
                 "IBKR did not confirm the copy before the deadline".to_string(),
             );
         }
-        Ok(None) | Err(_) => {}
+        None => {}
     }
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return CopyOutcome::Unknown(
                 "IBKR did not list the copy among open orders before the deadline".to_string(),
             );
         }
-        tokio::time::sleep(VERIFY_RETRY_DELAY.min(remaining)).await;
         if let Ok(Ok(orders)) = tokio::time::timeout_at(deadline, read_open()).await
             && let Some(found) = orders.iter().find(|order| order.order_id == order_id)
         {
@@ -776,6 +791,10 @@ where
                 _ => {}
             }
         }
+        tokio::time::sleep(
+            VERIFY_RETRY_DELAY.min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
     }
 }
 
@@ -783,10 +802,10 @@ where
 fn copy_event_outcome(order_id: i32, event: &PlaceOrder) -> Option<CopyOutcome> {
     let (status, filled) = match event {
         PlaceOrder::OrderStatus(status) if status.order_id == order_id => {
-            (status.status, status.filled)
+            (&status.status, status.filled)
         }
-        PlaceOrder::OpenOrder(order) if order.order_id == order_id => {
-            (order.order_state.status, order.order.filled_quantity)
+        PlaceOrder::OpenOrder(order) if order.order_id == order_id && !order.order.what_if => {
+            (&order.order_state.status, order.order.filled_quantity)
         }
         PlaceOrder::ExecutionData(execution) if execution.execution.order_id == order_id => {
             return Some(CopyOutcome::Filled);
@@ -806,7 +825,8 @@ fn copy_event_outcome(order_id: i32, event: &PlaceOrder) -> Option<CopyOutcome> 
         }
         OrderStatusKind::PendingSubmit
         | OrderStatusKind::ApiPending
-        | OrderStatusKind::PendingCancel => None,
+        | OrderStatusKind::PendingCancel
+        | OrderStatusKind::Unknown(_) => None,
     }
 }
 
@@ -1087,8 +1107,7 @@ impl LinkedSession<'_> {
                         open.iter().any(|order| {
                             order.order_id == *order_id
                                 && order.order.client_id == self.client_id
-                                && (order.order_state.status.is_active()
-                                    || order.order_state.status == OrderStatusKind::ApiPending)
+                                && may_be_working(&order.order_state.status)
                         })
                     })
                     .collect();
@@ -1423,9 +1442,12 @@ impl LinkedSession<'_> {
                 order_id: exit_order_id,
                 account: self.account,
                 customer_order_id,
+                quantity: order.total_quantity,
+                changes_on_arrival: changes_on_arrival(&order),
             },
             OutcomeDeadlines {
                 acknowledgement: left.saturating_sub(follow_up),
+                settle: ORDER_SETTLE_GRACE,
                 follow_up,
             },
             || self.provider_orders(),
@@ -1547,7 +1569,13 @@ impl LinkedSession<'_> {
                         original.order_id
                     );
                     return match self.roll_back(&copy_ids, self.cancels_deadline()).await {
-                        Ok(()) => cancel_response(self.account, target, false, "rejected", &detail),
+                        Ok(()) => cancel_response(
+                            self.account,
+                            target,
+                            false,
+                            OrderOutcomeStatus::Rejected,
+                            &detail,
+                        ),
                         Err(problem) => cancel_indeterminate_response(
                             self.account.to_string(),
                             target,
@@ -1628,7 +1656,13 @@ impl LinkedSession<'_> {
                 for warning in warnings {
                     message.push_str(&format!(". Warning: {warning}"));
                 }
-                cancel_response(self.account, target, true, "cancelled", &message)
+                cancel_response(
+                    self.account,
+                    target,
+                    true,
+                    OrderOutcomeStatus::Cancelled,
+                    &message,
+                )
             }
             CancelOutcome::Filled => {
                 let note = self.roll_back_note(&copy_ids, self.deadline).await;
@@ -1636,7 +1670,7 @@ impl LinkedSession<'_> {
                     self.account,
                     target,
                     false,
-                    "filled",
+                    OrderOutcomeStatus::Filled,
                     &format!("IBKR reports the order filled before cancellation{note}"),
                 )
             }
@@ -1646,7 +1680,7 @@ impl LinkedSession<'_> {
                     self.account,
                     target,
                     false,
-                    "rejected",
+                    OrderOutcomeStatus::Rejected,
                     &format!("{reason}{note}"),
                 )
             }
@@ -1683,7 +1717,7 @@ fn not_placed(account: &str, customer_order_id: &str, message: &str) -> OrderRes
         version: PROTOCOL_VERSION,
         provider: "ibkr",
         ok: false,
-        status: "rejected".to_string(),
+        status: OrderOutcomeStatus::Rejected,
         message: message.to_string(),
         account_ref: Some(account.to_string()),
         order_id: None,
@@ -1749,5 +1783,5 @@ pub(super) fn own_working_order(
         .find(|order| order.client_id == client_id && order.order_id == order_id)
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "sim")]
+pub(crate) mod sim;

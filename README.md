@@ -1,11 +1,18 @@
 # Sunk IBKR Bridge
 
+The bridge is licensed under GPL-3.0-only; see [LICENSE](LICENSE). Its [public source and build instructions](https://github.com/sunk-cost-capital/sunk-ibkr-bridge)
+let web users inspect and run the local adapter without installing Sunk Desktop.
+IB Gateway is supplied separately by Interactive Brokers.
+
+The original `source-v0.6.0` publication remains available under MIT. Current
+source and releases from 0.6.1 use GPL-3.0-only.
+
 `sunk-ibkr-bridge` is a loopback-only adapter that lets an explicitly allowed
 HTTPS web application use the TWS socket API exposed by IB Gateway on the same
 computer.
 
 ```text
-HTTPS web app -> http://127.0.0.1:17654 -> 127.0.0.1:4002 or :4001
+HTTPS web app -> http://127.0.0.1:17654 -> 127.0.0.1:4001 (live) or :4002 (--paper)
 ```
 
 The core `Gateway` implementation is also used by the Electron native sidecar,
@@ -15,14 +22,21 @@ connection recovery, and order-safety behavior.
 ## Run
 
 Install [IB Gateway](https://www.interactivebrokers.com/en/trading/ibgateway-latest.php),
-sign in, and enable socket API clients. The bridge tries the standard paper port
-`4002` before the standard live port `4001`.
+sign in, and enable socket API clients. The bridge connects to the standard live
+port `4001` by default. Pass `--paper` to connect to paper port `4002` instead;
+it does not fall back between live and paper sockets.
 
 Then run:
 
 ```bash
 SUNK_IBKR_BRIDGE_TOKEN='at-least-32-random-bytes' \
   cargo run --release --locked
+```
+
+For paper trading, add the flag after Cargo's argument separator:
+
+```bash
+cargo run --release --locked -- --paper
 ```
 
 When no token is configured, the bridge generates a temporary 32-byte token and
@@ -40,15 +54,18 @@ cargo run --locked -- \
 
 Available configuration:
 
+- `--paper` — use paper port `4002` instead of the default live port `4001`.
 - `--listen 127.0.0.1:17654` — browser-facing loopback socket.
-- `--gateway-address 127.0.0.1:4002` — optional explicit IB Gateway loopback
-  socket instead of paper-first discovery.
+- `--gateway-address 127.0.0.1:4001` — optional explicit IB Gateway loopback
+  socket; overrides the mode selected by default or `--paper`.
 - `--client-id 17654` — optional positive non-zero TWS client ID.
 - `--allow-origin ORIGIN` — exact HTTP(S) origin; repeatable.
 - `--token TOKEN` or `SUNK_IBKR_BRIDGE_TOKEN` — request-signing secret with at
   least 32 bytes.
 - `SUNK_IBKR_GATEWAY_ADDRESS` and `SUNK_IBKR_CLIENT_ID` — process-local advanced
-  equivalents for the gateway address and client ID.
+  equivalents for the gateway address and client ID. The environment address also
+  overrides the mode; explicit CLI address and client ID take precedence over
+  their environment equivalents.
 
 ## Browser protocol
 
@@ -62,7 +79,13 @@ Version 3 exposes only these high-level operations, all backed by the shared
 - `POST /v1/client-exchange/market-data/options/quote` — one listed option by
   `conid`, quoted for the request (the web app prices capped option closes
   from it)
+- `POST /v1/client-exchange/market-data/stocks/snapshot` — one live IBKR
+  regulatory snapshot of a stock's top of book (the web app prices a
+  protected market order from it when the streamed quote is delayed; IBKR
+  bills USD 0.01 per snapshot)
 - `POST /v1/client-exchange/orders`
+- `POST /v1/client-exchange/orders/preview` — IBKR's what-if commission and
+  margin estimate of one order, which is checked and never placed
 - `POST /v1/client-exchange/orders/reconcile`
 - `GET /v1/client-exchange/stream` — authenticated WebSocket subscriptions for
   account summaries (net liquidation, total cash, available funds and gross
@@ -139,6 +162,8 @@ version to tell the user to update an older bridge.
 
 | Protocol | Bridge crate | Change |
 | --- | --- | --- |
+| 3 | 0.8.0 | Adds `POST /v1/client-exchange/market-data/stocks/snapshot`, one live IBKR regulatory snapshot of a stock (real-time mode, so IBKR answers live or refuses; billed USD 0.01 by IBKR), which the web app prices protected market orders from when the streamed quote is delayed. Candle streams now request their series again after IBKR request errors (at least 60 s later), after a conid's failed contract lookup and after lost market-data connectivity (1100/1101/1300), and skip a malformed update bar, instead of ending. A candle read or stream setup whose contract lookup IBKR leaves unanswered now fails after 12 s, and an option chain after 45 s, instead of blocking every later candle load or chain. A candle read or stream setup ends within 14 s, its wait behind earlier history reads included, so a read the web app has given up on no longer holds up later ones, and a history end later than now is read as now. A candle read whose window holds no well-formed IBKR bar (a weekend, a halt) answers with no candles instead of an error. Option quotes load again: IB Gateway's last trade date (`YYYYMMDD HH:MM:SS Zone`) is cut to its date before it is sent back (IBKR refused every quote with 10372), and a call no longer reports the put side's zero open interest or volume. A delayed option quote now carries IBKR's delayed model delta and mark, and its stream waits for the delta; a bid or ask computation without a delta no longer clears one. Only IBKR's no-live-data advisories (10089, 10167) mark an option quote delayed; partial-subscription notices (10090, 10091) make it non-tradable instead, and a live bid and ask that arrive with delayed greeks or volume are reported live and non-tradable. Additive: the web app asks a bridge naming 0.8.0 or newer (or one whose release it does not know yet, reading `not_found` as an older bridge), and older web builds never call the route. |
+| 3 | 0.7.0 | Adds `POST /v1/client-exchange/orders/preview`, IBKR's what-if commission and margin estimate of an order, which is never placed. Option chains take an optional `expiry` (`YYYY-MM-DD`) and always answer with `expirations`, every unexpired listed expiry, nearest first; a requested expiry resolves extra strike candidates because later expiries list fewer strikes. Web builds before this support parse the chain strictly and reject `expirations`, so production web must ship it before this bridge (or a desktop app bundling it) is published. Additive: older bridges answer the estimate route with `not_found` and refuse `expiry`, and the web app sends `expiry` only to a runtime that listed `expirations`. |
 | 3 | 0.6.0 | Order events (`status` and `execution`) add `ocaGroup`: the order's IBKR OCA group with overfill protection (types 1 and 2), always sent and `null` when none. The web app names a parentless `STP`/`STP LMT` in an `oca-sunk-<uuid>` group a stop loss, so stop losses set on a position push, and reads the `X-Sunk-Bridge-Release` header to tell users on older bridges that only bracket fills push. Web builds before this support reject the unknown key and drop every order event, so production web must ship it before this bridge (or a desktop app bundling it) is published. Additive: older bridges keep streaming without it. |
 | 3 | 0.5.0 | Account-balance updates add an optional `summary`: net liquidation, total cash, available funds and gross position value in USD. Web builds before this summary support reject the field, as they reject the new account-state order fields, so production web must ship this support before a bridge with it is published. Adds the `stop_limit`, `trailing_stop`, `trailing_stop_limit`, `market_if_touched`, `limit_if_touched`, `market_on_open`, `limit_on_open`, `market_on_close` and `limit_on_close` order types, `day` time in force, the optional order fields `trailingPercent`, `limitOffset`, `outsideRth` and `algo` (Adaptive), `orderType`, `timeInForce`, `outsideRth` and `algo` on account-state orders (`orderType` is `null` for an order the bridge cannot place as reported; the web terminal moves only a `limit` or `stop_market` exit it can re-place with the same time in force, extended hours and Adaptive routing), a trailing stop's `trailStopPrice` as its account-state `triggerPrice`, `priceIncrementRules` on stock quotes (the contract's IBKR market rules, always sent, empty until a retried lookup succeeds; the web app prices protected market limits on them, and reads an omitted key as a runtime that never sends them), and the `X-Sunk-Bridge-Release` response header the web app gates them on. Additive: older bridges refuse only orders that use them, before any Gateway access, and the web app does not send them there. |
 | 3 | 0.4.0 | Adds the `order_events` WebSocket subscription, linked exits (`reduceOnly` orders join one OCA group per position; responses add `exit`), `ocaGroup`, `parentId` and `filledQuantity` on account-state orders, and `serverLink` (IB Gateway's link to IBKR's servers, from TWS 1100/1101/1102/2110) on account state. Additive: `0.2.0` and `0.3.0` reject only that subscription and `reduceOnly: true`. |
@@ -154,7 +179,9 @@ reconnect in a loop, so their IBKR balance disappears. **Promote the web build
 that includes the account summary to production before publishing bridge
 0.5.0.** Likewise, **promote the web build that accepts `ocaGroup` on order
 events before publishing bridge 0.6.0 or a desktop app that bundles it**;
-older web builds reject those events, so no IBKR stop fill would push.
+older web builds reject those events, so no IBKR stop fill would push. **Promote the web build that accepts option-chain `expirations` before
+publishing bridge 0.7.0 or a desktop app that bundles it**; older web builds
+reject the chain, so no IBKR option ladder or option buy would load.
 
 To update, stop the running bridge, get the current build from the
 [bridge releases](https://github.com/sunk-cost-capital/sunk-ibkr-bridge/releases/latest)
@@ -164,9 +191,11 @@ source, and start it again with the same token (see [Run](#run)).
 
 ## Trading safety
 
-All operations share one serialized IB Gateway connection. Read-only candles and
-option-chain operations reconnect and retry once after an availability failure.
-Order submission is never retried after the provider boundary.
+All operations share one IB Gateway connection; orders and cancels are
+serialized on it, and reads never wait behind them. Read-only operations retry
+once on a new connection only when the shared connection dropped; a read that
+times out on a live connection fails alone and leaves it in place. Order
+submission is never retried after the provider boundary.
 
 Each order carries a caller-generated `sunk-<uuid>` `customerOrderId`, sent to
 IBKR as the order's `order_ref`. The web app persists it before sending the
@@ -217,15 +246,6 @@ blocked across bridge and browser restarts until reconciliation finds the
 order or the operator clears it (`release: true`). See
 [`docs/ibkr-gateway-contract.md`](docs/ibkr-gateway-contract.md) for the
 full operational contract.
-
-## Licensing
-
-Current source is licensed under GPL-3.0-only. The immutable
-[`source-v0.6.0`](https://github.com/sunk-cost-capital/sunk-ibkr-bridge/tree/source-v0.6.0)
-snapshot and its release source archive remain available under their original
-MIT license. Existing release binaries and checksums are unchanged.
-`SOURCE.json` identifies the upstream source of this tree; the subsequent license
-change is recorded in this repository history.
 
 ## Source and releases
 

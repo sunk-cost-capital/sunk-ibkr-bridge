@@ -4,7 +4,8 @@ use rand::RngCore;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use sunk_ibkr_bridge::{
-    BridgeConfig, DEFAULT_BRIDGE_CLIENT_ID, GatewayConfig, SecurityConfig, parse_gateway_address,
+    BridgeConfig, DEFAULT_BRIDGE_CLIENT_ID, DEFAULT_LIVE_GATEWAY_ADDRESS,
+    DEFAULT_PAPER_GATEWAY_ADDRESS, GatewayConfig, SecurityConfig, parse_gateway_address,
 };
 
 const DEFAULT_ORIGIN: &str = "https://sunkcostcapital.com";
@@ -14,23 +15,31 @@ struct Args {
     listen: SocketAddr,
     gateway_address: Option<SocketAddr>,
     client_id: Option<i32>,
+    paper: bool,
     allowed_origins: Vec<String>,
     token: Option<String>,
 }
 
 impl Args {
     fn parse() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::parse_from(env::args().skip(1), env::var("SUNK_IBKR_BRIDGE_TOKEN").ok())
+    }
+
+    /// Parse flags before reading Gateway overrides so help and version always remain available.
+    fn parse_from(
+        mut arguments: impl Iterator<Item = String>,
+        mut token: Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut listen = "127.0.0.1:17654".parse()?;
         let mut gateway_address = None;
         let mut client_id = None;
+        let mut paper = false;
         let mut allowed_origins = Vec::new();
-        let mut token = env::var("SUNK_IBKR_BRIDGE_TOKEN").ok();
-        let mut arguments = env::args().skip(1);
         while let Some(argument) = arguments.next() {
             let value = match argument.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "sunk-ibkr-bridge {}\n\n--listen ADDRESS\n--gateway-address ADDRESS\n--client-id ID\n--allow-origin ORIGIN (repeatable)\n--token TOKEN (or SUNK_IBKR_BRIDGE_TOKEN)",
+                        "sunk-ibkr-bridge {}\n\n--paper (use paper port 4002; default: live port 4001)\n--listen ADDRESS\n--gateway-address ADDRESS (overrides mode)\n--client-id ID\n--allow-origin ORIGIN (repeatable)\n--token TOKEN (or SUNK_IBKR_BRIDGE_TOKEN)",
                         env!("CARGO_PKG_VERSION")
                     );
                     std::process::exit(0);
@@ -38,6 +47,10 @@ impl Args {
                 "--version" | "-V" => {
                     println!("sunk-ibkr-bridge {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
+                }
+                "--paper" => {
+                    paper = true;
+                    continue;
                 }
                 "--listen" | "--gateway-address" | "--client-id" | "--allow-origin" | "--token" => {
                     arguments
@@ -62,9 +75,43 @@ impl Args {
             listen,
             gateway_address,
             client_id,
+            paper,
             allowed_origins,
             token,
         })
+    }
+
+    /// Resolve explicit CLI sockets over environment overrides and the selected mode's default.
+    fn gateway_config(
+        &self,
+        gateway_override: Option<&str>,
+        client_id_override: Option<&str>,
+    ) -> Result<GatewayConfig, Box<dyn std::error::Error>> {
+        let address = match self.gateway_address {
+            Some(address) => address,
+            None => parse_gateway_address(gateway_override.unwrap_or(if self.paper {
+                DEFAULT_PAPER_GATEWAY_ADDRESS
+            } else {
+                DEFAULT_LIVE_GATEWAY_ADDRESS
+            }))?,
+        };
+        let client_id = match self.client_id {
+            Some(client_id) => client_id,
+            None => client_id_override
+                .map(str::parse::<i32>)
+                .transpose()?
+                .unwrap_or(DEFAULT_BRIDGE_CLIENT_ID),
+        };
+        Ok(GatewayConfig::new(vec![address], client_id)?)
+    }
+}
+
+/// Read an optional process override without treating non-Unicode input as absent.
+fn optional_env(key: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    match env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(format!("could not read {key}: {error}").into()),
     }
 }
 
@@ -84,6 +131,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse()?;
+    let gateway = args.gateway_config(
+        optional_env("SUNK_IBKR_GATEWAY_ADDRESS")?.as_deref(),
+        optional_env("SUNK_IBKR_CLIENT_ID")?.as_deref(),
+    )?;
     if !args.listen.ip().is_loopback() {
         return Err("--listen must use a loopback address".into());
     }
@@ -98,17 +149,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         token
     });
-    let gateway = GatewayConfig::from_env(DEFAULT_BRIDGE_CLIENT_ID)?;
-    let gateway = if args.gateway_address.is_some() || args.client_id.is_some() {
-        GatewayConfig::new(
-            args.gateway_address
-                .map(|address| vec![address])
-                .unwrap_or_else(|| gateway.addresses().to_vec()),
-            args.client_id.unwrap_or(gateway.client_id()),
-        )?
-    } else {
-        gateway
-    };
     let config = BridgeConfig {
         listen: args.listen,
         gateway,
@@ -117,3 +157,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sunk_ibkr_bridge::run(config).await?;
     Ok(())
 }
+
+#[cfg(feature = "sim")]
+#[allow(dead_code)]
+#[path = "main/sim.rs"]
+pub(crate) mod sim;

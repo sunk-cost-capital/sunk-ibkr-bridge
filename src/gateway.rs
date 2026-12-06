@@ -8,11 +8,12 @@ use crate::contract::{
     AccountOpenOrder, AccountPosition, AccountStateRequest, AccountStateResponse,
     AccountValueSummary, AdaptivePriority, AlgoStrategy, CancelOrderRequest, Candle, CandleRequest,
     GatewayDetection, InstrumentKind, OptionChainRequest, OptionChainResponse, OptionContract,
-    OptionContractRight, OptionQuoteRequest, OptionQuoteResponse, OrderAlgo, OrderProtection,
-    OrderRequest, OrderResponse, OrderType, PROTOCOL_VERSION, PriceIncrementRule, ProbeResponse,
-    ProtectionLegKind, ProtectionLegOutcome, ProtectionLegRequest, ProtectionOutcome,
-    ProtectionStatus, QuoteDataType, ReconcileOrderRequest, ReconcileOrderResponse,
-    ReconcileOrderState, ServerLink, StockQuote, StockQuoteRequest,
+    OptionContractRight, OptionQuoteRequest, OptionQuoteResponse, OrderAlgo, OrderOutcomeStatus,
+    OrderPreviewResponse, OrderProtection, OrderRequest, OrderResponse, OrderType,
+    PROTOCOL_VERSION, PriceIncrementRule, ProbeResponse, ProtectionLegKind, ProtectionLegOutcome,
+    ProtectionLegRequest, ProtectionOutcome, ProtectionStatus, QuoteDataType,
+    ReconcileOrderRequest, ReconcileOrderResponse, ReconcileOrderState, ServerLink, StockQuote,
+    StockQuoteRequest,
 };
 use crate::order_events::{OrderEventHub, OrderEventSubscription};
 use chrono::{NaiveDate, Utc};
@@ -31,7 +32,7 @@ use ibapi::market_data::realtime::TickTypes;
 use ibapi::market_data::{MarketDataType, TradingHours};
 use ibapi::orders::{
     Action, CancelOrder, ExecutionData, ExecutionFilter, Executions, OcaType, Order, OrderData,
-    OrderStatusKind, Orders, PlaceOrder, TimeInForce,
+    OrderState, OrderStatusKind, Orders, PlaceOrder, TimeInForce,
 };
 use ibapi::prelude::{Client, NoticeCategory, SubscriptionItem};
 use ibapi::subscriptions::{
@@ -48,19 +49,24 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-mod linked_exits;
-mod order_messages;
-mod server_link;
+pub(crate) mod leg_state;
+pub(crate) mod linked_exits;
+pub(crate) mod order_messages;
+pub(crate) mod server_link;
+#[cfg(feature = "sim")]
+pub(crate) mod sim;
 
+use leg_state::{LegEvent, LegFill, LegState};
 use linked_exits::{
     CancelPlan, ExitBook, LinkedSession, NewExitPlan, own_working_order, plan_cancel,
     plan_new_exit, working_orders,
 };
 use order_messages::{
-    ORDER_FOLLOW_UP_TIMEOUT, OrderMessage, OutcomeDeadlines, ProviderNote, ProviderOrders,
-    SubmittedOrder, classify_order_message, completed_reason, describe_notes, follow_up,
-    is_terminal, read_provider_orders, reports_working_status, single_order_outcome,
-    snapshot_status_event, with_provider_notes,
+    EXECUTED_STILL_LISTED_WORKING, ORDER_FOLLOW_UP_TIMEOUT, ORDER_SETTLE_GRACE, OrderMessage,
+    OutcomeDeadlines, ProviderNote, ProviderOrders, STILL_LISTED_WORKING, SubmittedOrder,
+    changes_on_arrival, classify_order_message, completed_reason, describe_notes, follow_up,
+    may_be_working, read_provider_orders, single_order_outcome, snapshot_status_event,
+    with_provider_notes,
 };
 use server_link::ServerLinkWatch;
 
@@ -75,16 +81,59 @@ pub const DEFAULT_DESKTOP_CLIENT_ID: i32 = 17_655;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MANAGED_ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a live connection's managed accounts are reused before the next
+/// connection lookup asks IB Gateway for them again. IBKR fixes the list at
+/// login, so this only bounds how long a re-login under the same API session
+/// can go unnoticed.
+const MANAGED_ACCOUNTS_REFRESH: Duration = Duration::from_secs(30);
+/// Longest wait for IB Gateway to answer a connection probe's live round trip.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Consecutive unanswered managed-accounts re-reads after which a client that
+/// still reports itself connected is treated as wedged and replaced. With
+/// [`MANAGED_ACCOUNTS_REFRESH`] this is roughly 60 to 90 seconds of silence.
+const MAX_FAILED_ACCOUNT_REFRESHES: u32 = 3;
 const READ_TIMEOUT: Duration = Duration::from_secs(12);
 const QUOTE_TIMEOUT: Duration = Duration::from_secs(6);
-/// Longest single-option quote read, operation lock and retry included. The
+/// Longest single-option quote read, its reconnect retry included. The
 /// desktop sidecar's and the web app's deadlines are longer, so neither gives
-/// up while the read still holds the lock.
+/// up before the read ends.
 const OPTION_QUOTE_BUDGET: Duration = Duration::from_secs(15);
+/// Longest wait for one historical-candle read or candle-stream setup, its
+/// turn on the history lock included. Shorter than the desktop sidecar's and
+/// the web app's deadlines (15 s), so a read the caller has given up on
+/// leaves the queue instead of holding the lock for every later chart.
+const HISTORY_READ_BUDGET: Duration = Duration::from_secs(14);
+/// Longest stock quote snapshot read, contract lookup and reconnect retry
+/// included. The desktop sidecar's and the web app's deadlines are longer,
+/// so neither gives up before the read ends.
+const STOCK_QUOTE_SNAPSHOT_BUDGET: Duration = Duration::from_secs(15);
+/// Longest what-if order check, waits for the earlier check and the order
+/// lock included. The desktop sidecar's and the web app's deadlines are
+/// longer, so neither gives up on a check still running.
+const ORDER_PREVIEW_BUDGET: Duration = Duration::from_secs(12);
+/// Longest IBKR warning a preview carries, in characters: well under the
+/// 2,000 UTF-16 units the desktop and web schemas accept.
+const MAX_PREVIEW_WARNING_CHARS: usize = 1_000;
+/// How long IB Gateway may take to answer one what-if order.
+const ORDER_PREVIEW_RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
 const ORDER_OPERATION_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longest a live stock quote may go without any provider tick before its
 /// subscription is treated as silently lost and resubscribed.
 const LIVE_QUOTE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a stock quote may stay delayed before its line is first
+/// requested again.
+///
+/// IBKR falls back to delayed data when live data is unavailable at request
+/// time, which can be transient: IB Gateway still connecting its
+/// market-data farms after a restart, or another live session holding the
+/// subscription. IBKR documents no upgrade of an existing line once live
+/// data returns, so a line opened then could stay delayed, refusing every
+/// protected market order, until it is requested again.
+const DELAYED_QUOTE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest wait between re-requests of a line that stays delayed, so an
+/// account without live data does not re-request every line every 30
+/// seconds for as long as it is open.
+const DELAYED_QUOTE_RECHECK_MAX_INTERVAL: Duration = Duration::from_secs(300);
 /// Unrouted TWS notices after which existing market-data lines deliver
 /// nothing: connectivity lost (1100), restored with data lost (1101), and
 /// socket port reset (1300).
@@ -94,9 +143,13 @@ const NO_SECURITY_DEFINITION_CODE: i32 = 200;
 const ORDER_PREPARATION_TIMEOUT: Duration = Duration::from_secs(14);
 const ORDER_SUBMISSION_TIMEOUT: Duration = Duration::from_secs(2);
 const ORDER_ACKNOWLEDGEMENT_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long a cancellation's stream may still report a status after IBKR's
+/// `202` before the `202` stands as the answer.
+const CANCEL_STATUS_GRACE: Duration = Duration::from_millis(250);
 /// Event-stream and follow-up deadlines once an order was handed to TWS.
 const ORDER_OUTCOME_DEADLINES: OutcomeDeadlines = OutcomeDeadlines {
     acknowledgement: ORDER_ACKNOWLEDGEMENT_TIMEOUT,
+    settle: ORDER_SETTLE_GRACE,
     follow_up: ORDER_FOLLOW_UP_TIMEOUT,
 };
 /// Bounds one order-reference reconciliation across its three provider reads.
@@ -105,21 +158,30 @@ const ORDER_RECONCILIATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OCA_GROUP_LENGTH: usize = 512;
 /// Prefix of every caller-generated IBKR order reference.
 const CUSTOMER_ORDER_ID_PREFIX: &str = "sunk-";
-#[cfg(test)]
+/// The shortest deadline a caller (the desktop sidecar or the web app) gives an
+/// order or cancellation; the simulations check every operation ends before it.
+#[cfg(feature = "sim")]
 const ORDER_CALLER_TIMEOUT_FLOOR: Duration = Duration::from_secs(30);
 const MAX_STRIKES_PER_SIDE: usize = 20;
+/// Strike candidates resolved per kept strike for a requested expiry. The
+/// chain's strike list is the union of every expiry's, and a later expiry
+/// often lists only every second or fourth of them.
+const REQUESTED_EXPIRY_STRIKE_CANDIDATES: usize = 3;
 const MAX_HISTORY_POINTS: usize = 1_000;
 /// Keeps contract-detail requests below the provider's conservative pacing limit.
 const OPTION_CONTRACT_RESOLUTION_CONCURRENCY: usize = 8;
 /// Bounds a maximum 80-contract chain to two quote waves before caller timeout.
 const OPTION_QUOTE_CONCURRENCY: usize = MAX_STRIKES_PER_SIDE * 2;
-#[cfg(test)]
-const OPTION_CHAIN_CALLER_TIMEOUT_FLOOR: Duration = Duration::from_secs(45);
+/// Longest option-chain read, its reconnect retry included. The web app
+/// gives up after this long and the desktop sidecar later, so a chain still
+/// running then has no reader. The bound also keeps one lookup IB Gateway
+/// never answers from holding `option_reads`, and every later chain, for good.
+const OPTION_CHAIN_BUDGET: Duration = Duration::from_secs(45);
 const DETECTION_CLIENT_ID_OFFSET: i32 = 100;
-/// Empty `futFopExchange` value required when discovering stock option chains.
-const STOCK_OPTION_FUT_FOP_EXCHANGE: &str = "";
-/// IBKR code for an option quote with only partially entitled market data.
-const PARTIAL_OPTION_MARKET_DATA_CODE: i32 = 10_091;
+/// IBKR codes for an option quote with only partially entitled market data:
+/// 10090 (part of the data is not subscribed) and 10091 (part of it needs an
+/// additional API subscription). The quote's bid and ask may still be live.
+const PARTIAL_OPTION_MARKET_DATA_CODES: [i32; 2] = [10_090, 10_091];
 const HISTORICAL_DATA_ERROR_CODE: i32 = 162;
 const HISTORICAL_NO_DATA_MESSAGE: &str = "HMDS query returned no data";
 
@@ -270,7 +332,8 @@ pub fn parse_gateway_address(value: &str) -> Result<SocketAddr, GatewayError> {
 /// sidecar.
 pub struct Gateway {
     config: GatewayConfig,
-    active: Mutex<Option<Arc<Client>>>,
+    /// The shared TWS client every read, stream and order uses.
+    active: Mutex<Option<ActiveClient>>,
     /// Serializes order and cancellation work. Shared so that a linked exit,
     /// which places and cancels several orders, can keep holding it in its
     /// own task when the caller stops waiting.
@@ -291,6 +354,25 @@ pub struct Gateway {
     /// markers, and one can end early without some orders. Account-state
     /// polling, reconciliation and order follow-ups each take it for one read.
     snapshots: Arc<Mutex<()>>,
+    /// One what-if order check at a time, so checks queue here rather than
+    /// in front of orders on `operation`, which a check holds only to take
+    /// its order id and send.
+    previews: Mutex<()>,
+    /// One option chain at a time. A chain opens up to 40 quote lines at
+    /// once, so two in parallel could pass IBKR's market-data line limit. A
+    /// single option quote opens one line and never waits for it, so pricing
+    /// an order is not held up by a chain. Orders never take it.
+    option_reads: Mutex<()>,
+    /// One historical-candle read or candle-stream setup at a time, which
+    /// keeps bursts of news-row candle polls inside IBKR's history pacing.
+    /// Orders never take it.
+    history_reads: Mutex<()>,
+    /// Source of [`ActiveClient::generation`].
+    connection_generation: std::sync::atomic::AtomicU64,
+    /// One discovery at a time: each opens a temporary client with the same
+    /// detection client id, which TWS refuses twice (code 326). Orders never
+    /// take it.
+    detections: Mutex<()>,
     /// Every IBKR market-rule lookup, one at a time (see [`MarketRuleCache`]).
     market_rules: Arc<MarketRuleCache>,
     /// IB Gateway's link to IBKR's servers, watched on the current connection.
@@ -298,6 +380,24 @@ pub struct Gateway {
     /// Order-update fan-out for the current TWS client, started by the first
     /// order-event consumer and replaced when the connection changes.
     order_events: Mutex<Option<OrderEventHub>>,
+}
+
+/// The shared TWS client and the managed accounts it last reported.
+///
+/// Connection lookups reuse the list instead of asking IB Gateway on every
+/// read: a busy Gateway can be slow to answer, and treating one slow answer
+/// as a dead session replaced the connection and ended every stream on it.
+struct ActiveClient {
+    client: Arc<Client>,
+    accounts: Vec<String>,
+    /// When `accounts` was last asked of IB Gateway, answered or not.
+    accounts_checked_at: tokio::time::Instant,
+    /// Re-reads of `accounts` in a row that IB Gateway did not answer.
+    failed_account_refreshes: u32,
+    /// Distinguishes this client from the one it replaced, so a read that
+    /// failed on an earlier client retries even after another caller has
+    /// already reconnected.
+    generation: u64,
 }
 
 /// Selected IBKR account value normalized for USD balance consumers.
@@ -576,8 +676,10 @@ fn currency_major_unit(currency: &str) -> Option<(String, f64)> {
 pub struct CandleSubscription {
     subscription: Subscription<HistoricalBarUpdate>,
     updates: FilterDataStream<Subscription<HistoricalBarUpdate>>,
+    /// The connection's unrouted TWS notices, which say when IB Gateway
+    /// lost the market-data connection the request rides on.
+    notices: NoticeStream,
     timeframe_ms: i64,
-    initial_snapshot_seen: bool,
 }
 
 /// Long-lived provider market-data subscription for one IBKR stock quote.
@@ -591,6 +693,80 @@ pub struct StockQuoteSubscription {
     /// The contract's tick rules once a lookup succeeds; dropping the
     /// subscription stops the lookup.
     price_rules: QuoteRules,
+    /// When a delayed line is next requested again.
+    delayed_recheck: DelayedQuoteRecheck,
+}
+
+/// Re-request schedule for a stock quote line IBKR serves delayed.
+///
+/// The deadline is armed by the first wait that starts on a delayed quote,
+/// or on a re-requested line whose mode is not known yet, and kept across
+/// waits, so a steady stream of delayed ticks cannot postpone it. Each
+/// re-request that does not turn the line non-delayed doubles the next
+/// interval up to `max_interval`; a non-delayed mode resets it.
+#[derive(Debug)]
+struct DelayedQuoteRecheck {
+    interval: Duration,
+    max_interval: Duration,
+    /// Re-requests since the line was last seen not delayed.
+    attempts: u32,
+    /// Armed while waiting on a delayed quote, or on a re-requested line
+    /// whose mode is not known yet; cleared once the line is not delayed.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl DelayedQuoteRecheck {
+    fn new(interval: Duration, max_interval: Duration) -> Self {
+        Self {
+            interval,
+            max_interval,
+            attempts: 0,
+            deadline: None,
+        }
+    }
+
+    /// Returns the re-request deadline for a quote in `data_type`.
+    ///
+    /// A delayed quote arms the deadline if none is set, and so does an
+    /// unknown mode after a re-request, so a new line that never reports
+    /// its mode is still requested again. A known non-delayed mode clears
+    /// the deadline and the backoff. A fresh line of unknown mode waits for
+    /// IBKR's report without a deadline.
+    fn deadline_for(&mut self, data_type: Option<QuoteDataType>) -> Option<tokio::time::Instant> {
+        match data_type {
+            Some(data_type) if !is_delayed_quote(data_type) => {
+                self.attempts = 0;
+                self.deadline = None;
+                None
+            }
+            None if self.attempts == 0 => None,
+            _ => {
+                let interval = self
+                    .interval
+                    .saturating_mul(2_u32.saturating_pow(self.attempts))
+                    .min(self.max_interval);
+                Some(
+                    *self
+                        .deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + interval),
+                )
+            }
+        }
+    }
+
+    /// Records that the deadline fired and the line is being requested again.
+    fn fired(&mut self) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.deadline = None;
+    }
+}
+
+/// Whether a quote mode is delayed exchange data, frozen or not.
+fn is_delayed_quote(data_type: QuoteDataType) -> bool {
+    matches!(
+        data_type,
+        QuoteDataType::Delayed | QuoteDataType::DelayedFrozen
+    )
 }
 
 /// The contract's tick rules as a background lookup reports them.
@@ -605,16 +781,6 @@ impl QuoteRules {
         Self {
             receiver,
             open: true,
-        }
-    }
-
-    /// Rules that never arrive, for tests of the tick wait alone.
-    #[cfg(test)]
-    fn closed() -> Self {
-        let (_sender, receiver) = tokio::sync::watch::channel(None);
-        Self {
-            receiver,
-            open: false,
         }
     }
 }
@@ -632,27 +798,30 @@ impl StockQuoteSubscription {
     /// receives no provider item at all for [`LIVE_QUOTE_IDLE_TIMEOUT`] is
     /// resubscribed in place on the same connection and contract; that is
     /// not an outage, so nothing is returned for it unless the resubscribe
-    /// itself fails.
+    /// itself fails. A delayed quote's line is requested again the same way
+    /// after [`DELAYED_QUOTE_RECHECK_INTERVAL`], backing off while it stays
+    /// delayed, so it turns live once IBKR can serve live data.
     ///
     /// # Errors
     ///
     /// Returns a provider error when IBKR ends the subscription with an
     /// error, for example a missing contract definition. Returns an
     /// availability error when TWS reports lost market-data connectivity
-    /// (1100, 1101, 1300). Returns the resubscribe's error when an idle line
-    /// cannot be replaced. The caller then reports the outage and
+    /// (1100, 1101, 1300). Returns the resubscribe's error when an idle or
+    /// delayed line cannot be replaced. The caller then reports the outage and
     /// resubscribes from scratch.
     ///
     /// When the contract's tick rules arrive, the current quote is returned
     /// again with them, so a quiet market does not wait for its next tick.
     pub async fn next(&mut self) -> Option<Result<StockQuote, GatewayError>> {
-        next_stock_quote_resubscribing_idle(
+        next_stock_quote_resubscribing(
             &mut self.line,
             self.notices.stream(),
             &mut self.state,
             &mut self.price_rules,
             current_time_ms,
             LIVE_QUOTE_IDLE_TIMEOUT,
+            &mut self.delayed_recheck,
         )
         .await
     }
@@ -660,7 +829,7 @@ impl StockQuoteSubscription {
 
 /// One stock quote market-data line that can be replaced in place.
 ///
-/// The seam lets the idle-resubscribe policy be tested without a Gateway.
+/// The seam lets the resubscribe policy be tested without a Gateway.
 trait StockQuoteLine {
     /// Provider items of the current line.
     type Ticks: Stream<Item = Result<SubscriptionItem<TickTypes>, ibapi::Error>> + Unpin;
@@ -780,47 +949,88 @@ impl CandleSubscription {
 
     /// Waits for the latest initial candle or the next provider-paced update.
     ///
+    /// A keep-up-to-date request delivers nothing once IB Gateway loses its
+    /// market-data connection (1100, 1101, 1300), yet IBKR never ends it, so
+    /// those notices end the wait with an availability error and the caller
+    /// requests the series again. An update bar that cannot be normalized is
+    /// skipped; the next one replaces it.
+    ///
     /// # Errors
     ///
-    /// Returns a contract error for malformed bars or an availability error
-    /// when the provider stream fails.
+    /// Returns a provider error when the initial history has no usable bar
+    /// or IBKR ends the stream with an error, and an
+    /// availability error for lost market-data connectivity.
     pub async fn next(&mut self) -> Option<Result<Candle, GatewayError>> {
-        loop {
-            let update = match self.updates.next().await? {
+        next_candle(
+            &mut self.updates,
+            self.notices.stream(),
+            self.timeframe_ms,
+            || Utc::now().timestamp_millis(),
+        )
+        .await
+    }
+}
+
+/// Waits for the next candle of a keep-up-to-date historical stream.
+///
+/// See [`CandleSubscription::next`]; the streams are parameters so the
+/// policy can be tested without a Gateway.
+async fn next_candle<S, Ns, N>(
+    updates: &mut S,
+    mut notices: Ns,
+    timeframe_ms: i64,
+    now_ms: N,
+) -> Option<Result<Candle, GatewayError>>
+where
+    S: Stream<Item = Result<HistoricalBarUpdate, ibapi::Error>> + Unpin,
+    Ns: Stream<Item = ibapi::Notice> + Unpin,
+    N: Fn() -> i64,
+{
+    let mut notices_open = true;
+    loop {
+        let update = tokio::select! {
+            update = updates.next() => match update? {
                 Ok(update) => update,
                 Err(error) => return Some(Err(provider_error("historical data stream", error))),
-            };
-            match update {
-                HistoricalBarUpdate::Historical(history) => {
-                    self.initial_snapshot_seen = true;
-                    let Some(mut candle) =
-                        history.bars.iter().filter_map(normalize_bar).next_back()
-                    else {
-                        return Some(Err(GatewayError::Contract(
-                            "IBKR returned no usable streaming candles".to_string(),
-                        )));
-                    };
-                    candle.is_snapshot = Some(true);
-                    candle.confirmed = candle.timestamp.saturating_add(self.timeframe_ms)
-                        <= Utc::now().timestamp_millis();
-                    return Some(Ok(candle));
-                }
-                HistoricalBarUpdate::Update(bar) => {
-                    let Some(mut candle) = normalize_bar(&bar) else {
-                        return Some(Err(GatewayError::Contract(
-                            "IBKR returned an invalid streaming candle".to_string(),
-                        )));
-                    };
-                    candle.is_snapshot = Some(false);
-                    candle.confirmed = false;
-                    return Some(Ok(candle));
-                }
-                HistoricalBarUpdate::End { .. } => {
-                    if !self.initial_snapshot_seen {
-                        continue;
+            },
+            notice = notices.next(), if notices_open => {
+                match notice {
+                    Some(notice) if QUOTE_CONNECTIVITY_LOSS_CODES.contains(&notice.code) => {
+                        return Some(Err(GatewayError::Unavailable(format!(
+                            "IBKR market data connection was interrupted ({})",
+                            notice.code
+                        ))));
                     }
+                    Some(_) => {}
+                    None => notices_open = false,
                 }
+                continue;
             }
+        };
+        match update {
+            HistoricalBarUpdate::Historical(history) => {
+                let Some(mut candle) = history.bars.iter().filter_map(normalize_bar).next_back()
+                else {
+                    // An empty history says nothing about the contract: IBKR
+                    // may have no bars yet, so the series is requested again.
+                    return Some(Err(GatewayError::Provider(
+                        "IBKR returned no usable streaming candles".to_string(),
+                    )));
+                };
+                candle.is_snapshot = Some(true);
+                candle.confirmed = candle.timestamp.saturating_add(timeframe_ms) <= now_ms();
+                return Some(Ok(candle));
+            }
+            HistoricalBarUpdate::Update(bar) => {
+                let Some(mut candle) = normalize_bar(&bar) else {
+                    tracing::warn!("skipping an IBKR streaming candle that cannot be normalized");
+                    continue;
+                };
+                candle.is_snapshot = Some(false);
+                candle.confirmed = false;
+                return Some(Ok(candle));
+            }
+            HistoricalBarUpdate::End { .. } => {}
         }
     }
 }
@@ -924,6 +1134,11 @@ impl Gateway {
             market_data_mode: Arc::new(Mutex::new(())),
             pending_orders: Arc::new(Mutex::new(HashMap::new())),
             snapshots: Arc::new(Mutex::new(())),
+            previews: Mutex::new(()),
+            option_reads: Mutex::new(()),
+            history_reads: Mutex::new(()),
+            connection_generation: std::sync::atomic::AtomicU64::new(0),
+            detections: Mutex::new(()),
             market_rules: Arc::new(MarketRuleCache::default()),
             server_link: Mutex::new(None),
             order_events: Mutex::new(None),
@@ -937,7 +1152,7 @@ impl Gateway {
     /// Returns an availability error when no configured Gateway accepts a TWS
     /// API connection or exposes at least one managed account.
     pub async fn detect(&self) -> Result<GatewayDetection, GatewayError> {
-        let _operation = self.operation.lock().await;
+        let _detection = self.detections.lock().await;
         let (client, accounts) = self
             .connect_new_for_account(None, self.config.detection_client_id())
             .await?;
@@ -955,13 +1170,20 @@ impl Gateway {
 
     /// Inspect managed accounts and select the requested accessible account.
     ///
+    /// The probe asks IB Gateway for its managed accounts on the shared
+    /// connection, so a live Gateway answers it in about one round trip
+    /// (plus a connect when there is no connection yet). It takes no
+    /// operation lock, because it changes nothing and must not wait behind an
+    /// order, and a slow answer fails only the probe, never the connection
+    /// other reads and streams are using.
+    ///
     /// # Errors
     ///
-    /// Returns an error for transport failures or ambiguous/missing account
-    /// selection.
+    /// Returns an error for transport failures, a Gateway that does not answer
+    /// within the probe timeout, or ambiguous/missing account selection.
     pub async fn probe(&self, account_ref: Option<String>) -> Result<ProbeResponse, GatewayError> {
-        let _operation = self.operation.lock().await;
-        let (_, accounts) = self.connect_for_account(account_ref.as_deref()).await?;
+        let (client, _) = self.connect_for_account(account_ref.as_deref()).await?;
+        let accounts = load_managed_accounts_within(&client, PROBE_TIMEOUT).await?;
         let account = select_account(&accounts, account_ref.as_deref())?;
         Ok(ProbeResponse {
             version: PROTOCOL_VERSION,
@@ -995,23 +1217,8 @@ impl Gateway {
         }
         // Provider snapshots can each wait for READ_TIMEOUT. Keep those reads
         // outside the mutation mutex so polling cannot starve an order or cancel.
-        for attempt in 0..2 {
-            match self
-                .account_state_once(request.account_ref.as_deref())
-                .await
-            {
-                Err(error @ GatewayError::Unavailable(_)) if attempt == 0 => {
-                    // A failed poll may reset and retry only when no mutation is
-                    // queued or active; otherwise leave reconciliation untouched.
-                    let Ok(_operation) = self.operation.try_lock() else {
-                        return Err(error);
-                    };
-                    self.reset_connection().await;
-                }
-                result => return result,
-            }
-        }
-        unreachable!("bounded account-state retry returns from every attempt")
+        self.read_reconnecting_once(|| self.account_state_once(request.account_ref.as_deref()))
+            .await
     }
 
     async fn account_state_once(
@@ -1147,7 +1354,7 @@ impl Gateway {
                 &account,
                 order_id,
                 false,
-                "rejected",
+                OrderOutcomeStatus::Rejected,
                 "IBKR order is not open for the selected account",
             ));
         };
@@ -1156,7 +1363,7 @@ impl Gateway {
                 &account,
                 order_id,
                 false,
-                "rejected",
+                OrderOutcomeStatus::Rejected,
                 &format!("IBKR order {order_id} was not cancelled: {reason}"),
             )),
             (CancelPlan::Relink { group, relink }, Some((book, first_order_id))) => {
@@ -1188,7 +1395,7 @@ impl Gateway {
                 &account,
                 order_id,
                 false,
-                "rejected",
+                OrderOutcomeStatus::Rejected,
                 &format!(
                     "IBKR order {order_id} was not cancelled: its linked exits could not be prepared for re-placing"
                 ),
@@ -1229,19 +1436,8 @@ impl Gateway {
         &self,
         account_ref: Option<String>,
     ) -> Result<AccountBalanceSubscription, GatewayError> {
-        let _operation = self.operation.lock().await;
-        for attempt in 0..2 {
-            match self
-                .account_balance_stream_once(account_ref.as_deref())
-                .await
-            {
-                Err(GatewayError::Unavailable(_)) if attempt == 0 => {
-                    self.reset_connection().await;
-                }
-                result => return result,
-            }
-        }
-        unreachable!("bounded read retry returns from every attempt")
+        self.read_reconnecting_once(|| self.account_balance_stream_once(account_ref.as_deref()))
+            .await
     }
 
     async fn account_balance_stream_once(
@@ -1274,23 +1470,19 @@ impl Gateway {
     /// Returns an error for invalid inputs, unavailable sessions, unsupported
     /// timeframes, or unusable provider data.
     pub async fn candles(&self, request: CandleRequest) -> Result<Vec<Candle>, GatewayError> {
-        let _operation = self.operation.lock().await;
-        for attempt in 0..2 {
-            match self.candles_once(&request).await {
-                Err(GatewayError::Unavailable(_)) if attempt == 0 => {
-                    self.reset_connection().await;
-                }
-                result => return result,
-            }
-        }
-        unreachable!("bounded read retry returns from every attempt")
+        tokio::time::timeout(HISTORY_READ_BUDGET, async {
+            let _history = self.history_reads.lock().await;
+            self.read_reconnecting_once(|| self.candles_once(&request))
+                .await
+        })
+        .await
+        .map_err(|_| GatewayError::Provider(history_budget_exceeded("historical candles")))?
     }
 
     async fn candles_once(&self, request: &CandleRequest) -> Result<Vec<Candle>, GatewayError> {
         let symbol = normalized_symbol(&request.symbol)?;
         let (client, _) = self.connect_for_account(None).await?;
-        let contract = resolve_stock_contract(&client, &symbol, request.conid).await?;
-        let contract = route_stock_market_data_contract(contract);
+        let contract = history_stock_contract(&client, &symbol, request.conid).await?;
         let bar_size = history_bar(&request.timeframe)?;
         let limit = request.limit.unwrap_or(500).clamp(1, MAX_HISTORY_POINTS);
         let fallback_ms = history_bar_millis(&request.timeframe)?.saturating_mul(limit as i64);
@@ -1313,21 +1505,27 @@ impl Gateway {
             Err(error) if is_empty_historical_data_error(&error) => return Ok(Vec::new()),
             Err(error) => return Err(provider_error("historical data", error)),
         };
-        let mut candles = response
+        let normalized = response
             .bars
             .iter()
             .filter_map(normalize_bar)
+            .collect::<Vec<_>>();
+        // Bars that are all malformed are a provider fault; well-formed bars
+        // that all fall outside the window (a weekend, a long halt) are an
+        // empty window, which charts answer by searching further back.
+        if normalized.is_empty() && !response.bars.is_empty() {
+            return Err(GatewayError::Contract(
+                "IBKR returned no usable historical candles".to_string(),
+            ));
+        }
+        let mut candles = normalized
+            .into_iter()
             .filter(|candle| request.from.is_none_or(|from| candle.timestamp >= from))
             .filter(|candle| request.to.is_none_or(|to| candle.timestamp < to))
             .collect::<Vec<_>>();
         candles.sort_by_key(|candle| candle.timestamp);
         if candles.len() > limit {
             candles.drain(..candles.len() - limit);
-        }
-        if candles.is_empty() {
-            return Err(GatewayError::Contract(
-                "IBKR returned no usable historical candles".to_string(),
-            ));
         }
         Ok(candles)
     }
@@ -1342,16 +1540,13 @@ impl Gateway {
         &self,
         request: CandleRequest,
     ) -> Result<CandleSubscription, GatewayError> {
-        let _operation = self.operation.lock().await;
-        for attempt in 0..2 {
-            match self.candle_stream_once(&request).await {
-                Err(GatewayError::Unavailable(_)) if attempt == 0 => {
-                    self.reset_connection().await;
-                }
-                result => return result,
-            }
-        }
-        unreachable!("bounded read retry returns from every attempt")
+        tokio::time::timeout(HISTORY_READ_BUDGET, async {
+            let _history = self.history_reads.lock().await;
+            self.read_reconnecting_once(|| self.candle_stream_once(&request))
+                .await
+        })
+        .await
+        .map_err(|_| GatewayError::Unavailable(history_budget_exceeded("candle stream setup")))?
     }
 
     async fn candle_stream_once(
@@ -1360,12 +1555,16 @@ impl Gateway {
     ) -> Result<CandleSubscription, GatewayError> {
         let symbol = normalized_symbol(&request.symbol)?;
         let (client, _) = self.connect_for_account(None).await?;
-        let contract = resolve_stock_contract(&client, &symbol, request.conid).await?;
-        let contract = route_stock_market_data_contract(contract);
+        let contract = history_stock_contract(&client, &symbol, request.conid).await?;
         let bar_size = history_bar(&request.timeframe)?;
         let timeframe_ms = history_bar_millis(&request.timeframe)?;
         let limit = request.limit.unwrap_or(500).clamp(1, MAX_HISTORY_POINTS);
         let duration = history_duration(None, None, timeframe_ms.saturating_mul(limit as i64));
+        // Subscribed before the request, so a connectivity notice that lands
+        // while it is sent is not missed.
+        let notices = client
+            .notice_stream()
+            .map_err(|error| provider_error("notice stream", error))?;
         let subscription = client
             .historical_data(&contract, bar_size)
             .what_to_show(HistoricalWhatToShow::Trades)
@@ -1377,8 +1576,8 @@ impl Gateway {
         Ok(CandleSubscription {
             updates: subscription.clone().filter_data(),
             subscription,
+            notices,
             timeframe_ms,
-            initial_snapshot_seen: false,
         })
     }
 
@@ -1463,6 +1662,10 @@ impl Gateway {
             },
             notices,
             state,
+            delayed_recheck: DelayedQuoteRecheck::new(
+                DELAYED_QUOTE_RECHECK_INTERVAL,
+                DELAYED_QUOTE_RECHECK_MAX_INTERVAL,
+            ),
         })
     }
 
@@ -1510,16 +1713,13 @@ impl Gateway {
         &self,
         request: OptionChainRequest,
     ) -> Result<OptionChainResponse, GatewayError> {
-        let _operation = self.operation.lock().await;
-        for attempt in 0..2 {
-            match self.option_chain_once(&request).await {
-                Err(GatewayError::Unavailable(_)) if attempt == 0 => {
-                    self.reset_connection().await;
-                }
-                result => return result,
-            }
-        }
-        unreachable!("bounded read retry returns from every attempt")
+        let _options = self.option_reads.lock().await;
+        tokio::time::timeout(
+            OPTION_CHAIN_BUDGET,
+            self.read_reconnecting_once(|| self.option_chain_once(&request)),
+        )
+        .await
+        .map_err(|_| GatewayError::Unavailable("IBKR option chain timed out".to_string()))?
     }
 
     async fn option_chain_once(
@@ -1532,6 +1732,18 @@ impl Gateway {
                 "maxStrikesPerSide must be between 1 and {MAX_STRIKES_PER_SIDE}"
             )));
         }
+        let requested_expiry = request
+            .expiry
+            .as_deref()
+            .map(|value| {
+                NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                    .ok()
+                    .filter(|date| date.format("%Y-%m-%d").to_string() == value)
+                    .ok_or_else(|| {
+                        GatewayError::Input("expiry must be a YYYY-MM-DD date".to_string())
+                    })
+            })
+            .transpose()?;
         let (client, _) = self.connect_for_account(None).await?;
         let mode = &*self.market_data_mode;
         let market_rules = &*self.market_rules;
@@ -1545,15 +1757,41 @@ impl Gateway {
                 version: PROTOCOL_VERSION,
                 underlying_symbol: symbol,
                 underlying_price,
+                expirations: Vec::new(),
                 contracts: Vec::new(),
             });
         };
-        let expiry = nearest_expiry(&chain.expirations)?;
-        let strikes = select_strikes(
-            &chain.strikes,
-            underlying_price,
-            request.max_strikes_per_side,
-        );
+        let listed = listed_expiries(&chain.expirations);
+        let expiry = match requested_expiry {
+            Some(date) => listed
+                .iter()
+                .find(|(listed, _)| *listed == date)
+                .ok_or_else(|| {
+                    GatewayError::Contract(format!(
+                        "IBKR lists no {symbol} options expiring {}",
+                        date.format("%Y-%m-%d")
+                    ))
+                })?,
+            None => listed.first().ok_or_else(|| {
+                GatewayError::Contract("IBKR returned no nonexpired option expiry".to_string())
+            })?,
+        }
+        .1
+        .clone();
+        let expirations = listed
+            .iter()
+            .map(|(date, _)| date.format("%Y-%m-%d").to_string())
+            .collect();
+        let later_expiry = requested_expiry
+            .is_some_and(|date| listed.first().is_some_and(|(nearest, _)| *nearest != date));
+        let candidates_per_side = if later_expiry {
+            (request.max_strikes_per_side * REQUESTED_EXPIRY_STRIKE_CANDIDATES)
+                .min(MAX_STRIKES_PER_SIDE)
+                .max(request.max_strikes_per_side)
+        } else {
+            request.max_strikes_per_side
+        };
+        let strikes = select_strikes(&chain.strikes, underlying_price, candidates_per_side);
         let specs = strikes.into_iter().flat_map(|strike| {
             [OptionRight::Call, OptionRight::Put]
                 .into_iter()
@@ -1586,6 +1824,9 @@ impl Gateway {
             .try_collect::<Vec<_>>()
             .await?;
         let contracts = require_option_contracts(contracts, &symbol)?;
+        // Only the nearest strikes the expiry actually lists are quoted.
+        let contracts =
+            keep_nearest_listed_strikes(contracts, underlying_price, request.max_strikes_per_side);
         let normalized = stream::iter(contracts)
             .map(|details| {
                 let client = Arc::clone(&client);
@@ -1605,6 +1846,7 @@ impl Gateway {
             version: PROTOCOL_VERSION,
             underlying_symbol: symbol,
             underlying_price,
+            expirations,
             contracts: normalized,
         })
     }
@@ -1617,11 +1859,10 @@ impl Gateway {
     /// and tradability rules (`normalize_option_contract`). The response
     /// names the underlying, whose option session applies.
     ///
-    /// Like the chain, the read holds the operation lock and retries once on
-    /// a fresh connection when the first attempt finds IB Gateway
-    /// unavailable. The whole read, the wait for the lock included, is
-    /// bounded by `OPTION_QUOTE_BUDGET`, so a slow Gateway never holds the
-    /// lock past the web app's own deadline and blocks the order after it.
+    /// Like the chain, the read retries once on a fresh connection only when
+    /// the shared connection dropped (`read_reconnecting_once`). The whole
+    /// read is bounded by `OPTION_QUOTE_BUDGET`, inside the web app's own
+    /// deadline.
     ///
     /// # Arguments
     ///
@@ -1646,18 +1887,10 @@ impl Gateway {
                 "option quote conid must be a positive IBKR contract id".to_string(),
             ));
         }
-        tokio::time::timeout(OPTION_QUOTE_BUDGET, async {
-            let _operation = self.operation.lock().await;
-            for attempt in 0..2 {
-                match self.option_quote_once(&request).await {
-                    Err(GatewayError::Unavailable(_)) if attempt == 0 => {
-                        self.reset_connection().await;
-                    }
-                    result => return result,
-                }
-            }
-            unreachable!("bounded read retry returns from every attempt")
-        })
+        tokio::time::timeout(
+            OPTION_QUOTE_BUDGET,
+            self.read_reconnecting_once(|| self.option_quote_once(&request)),
+        )
         .await
         .map_err(|_| GatewayError::Unavailable("IBKR option quote timed out".to_string()))?
     }
@@ -1682,6 +1915,91 @@ impl Gateway {
             underlying_symbol,
             contract,
         })
+    }
+
+    /// Takes one IBKR regulatory snapshot of a stock's live top of book.
+    ///
+    /// A streaming line is delayed when the account has no streaming
+    /// subscription for the listing (for example only IBKR's "US Securities
+    /// Snapshot and Futures Value Bundle"), and no re-request turns it live. A protected market order still needs a live touch to
+    /// price its limit from, so it asks for this snapshot instead: IBKR's
+    /// NBBO for US stocks taken at request time in real-time mode, billed
+    /// by IBKR at USD 0.01 per request (capped at the listing's streaming
+    /// fee each month). Each call is one new request, sent again only when
+    /// the connection drops mid-read; nothing is cached.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - Stock symbol, and the contract id when known.
+    ///
+    /// # Returns
+    ///
+    /// A `live` quote with the contract's tick rules, aged from the moment
+    /// its prices arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an input error for an invalid symbol, a contract error when
+    /// IBKR resolves no stock, a provider error when IBKR refuses the
+    /// snapshot (for example an account without the snapshot bundle) or
+    /// answers it with delayed data, and an availability error when IB
+    /// Gateway is unreachable or the snapshot does not finish within
+    /// [`STOCK_QUOTE_SNAPSHOT_BUDGET`].
+    pub async fn stock_quote_snapshot(
+        &self,
+        request: StockQuoteRequest,
+    ) -> Result<StockQuote, GatewayError> {
+        let symbol = stock_quote_symbol(&request.symbol, request.conid)?;
+        tokio::time::timeout(
+            STOCK_QUOTE_SNAPSHOT_BUDGET,
+            self.read_reconnecting_once(|| self.stock_quote_snapshot_once(&symbol, request.conid)),
+        )
+        .await
+        .map_err(|_| GatewayError::Unavailable("IBKR stock quote snapshot timed out".to_string()))?
+    }
+
+    async fn stock_quote_snapshot_once(
+        &self,
+        symbol: &str,
+        conid: Option<i64>,
+    ) -> Result<StockQuote, GatewayError> {
+        let (client, _) = self.connect_for_account(None).await?;
+        let (contract, price_increment_rules) =
+            provider_timeout(READ_TIMEOUT, "stock contract details", async {
+                let contract = resolve_stock_contract(&client, symbol, conid).await?;
+                let details = first_contract_details(&client, &contract).await?;
+                let rules = price_rules(&client, &self.market_rules, &details).await?;
+                Ok((contract, rules))
+            })
+            .await?;
+        let contract = route_stock_quote_contract(contract);
+        let canonical_symbol = contract.symbol.to_string();
+        let mut state = StockQuoteState::new(
+            if canonical_symbol.is_empty() {
+                symbol.to_string()
+            } else {
+                canonical_symbol
+            },
+            i64::from(contract.contract_id),
+            contract.currency.to_string(),
+            price_increment_rules,
+        );
+        let mut subscription =
+            request_stock_quote_snapshot(&client, &self.market_data_mode, &contract).await?;
+        let result = collect_stock_quote_snapshot(
+            &mut subscription,
+            &mut state,
+            current_time_ms,
+            QUOTE_TIMEOUT,
+        )
+        .await;
+        if !matches!(result, Ok(SnapshotEnd::Ended)) {
+            // Ended early on a full book, an error or the deadline: the
+            // request may still be open at IBKR.
+            subscription.cancel().await;
+        }
+        result?;
+        live_snapshot_quote(state)
     }
 
     /// Validate and submit one order without retrying an ambiguous side effect.
@@ -1772,7 +2090,7 @@ impl Gateway {
                 let outcome = session
                     .submit_exit(&details.contract, &request, plan, order_id)
                     .await;
-                if outcome.status != "indeterminate" {
+                if outcome.status != OrderOutcomeStatus::Indeterminate {
                     pending_orders.lock().await.remove(&task_account);
                 }
                 outcome
@@ -1793,7 +2111,7 @@ impl Gateway {
                 .insert(account.clone(), customer_order_id.clone());
             let outcome =
                 submit_bracket(&client, &details.contract, plan, &account, &self.snapshots).await;
-            if outcome.status != "indeterminate" {
+            if outcome.status != OrderOutcomeStatus::Indeterminate {
                 self.pending_orders.lock().await.remove(&account);
             }
             return Ok(outcome);
@@ -1831,15 +2149,111 @@ impl Gateway {
                 order_id,
                 account: &account,
                 customer_order_id: &customer_order_id,
+                quantity: provider_order.total_quantity,
+                changes_on_arrival: changes_on_arrival(&provider_order),
             },
             ORDER_OUTCOME_DEADLINES,
             || read_provider_orders_serialized(&client, &self.snapshots),
         )
         .await;
-        if outcome.status != "indeterminate" {
+        if outcome.status != OrderOutcomeStatus::Indeterminate {
             self.pending_orders.lock().await.remove(&account);
         }
         Ok(outcome)
+    }
+
+    /// Estimate one order's commission and margin effect without placing it.
+    ///
+    /// The order is built as [`Gateway::order`] would send it and sent with
+    /// IBKR's what-if flag, so IB Gateway checks it and answers with its
+    /// estimate instead of working it. Its fields are validated like an
+    /// order's, but its price increments and a reduce-only exit plan are
+    /// not: IBKR's own check refuses an off-tick price, and the estimate
+    /// covers the order itself, without bracket children or the linked-exit
+    /// grouping. It neither waits for nor clears an account's unresolved
+    /// submission.
+    ///
+    /// Checks run one at a time, and each holds the order lock only to take
+    /// an order id and send, so an order or cancellation never waits behind
+    /// IBKR's answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an input error for invalid order fields, an availability
+    /// error when IB Gateway is unreachable, and a provider error naming
+    /// IBKR's reason when it refuses the check or does not answer in time.
+    pub async fn preview_order(
+        &self,
+        request: OrderRequest,
+    ) -> Result<OrderPreviewResponse, GatewayError> {
+        validate_order_request(&request)?;
+        let requested_account = request
+            .account_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                GatewayError::Input("accountRef is required for order previews".to_string())
+            })?;
+        tokio::time::timeout(ORDER_PREVIEW_BUDGET, async {
+            let _preview = self.previews.lock().await;
+            self.preview_order_once(&request, &requested_account).await
+        })
+        .await
+        .map_err(|_| {
+            GatewayError::Provider("IBKR did not estimate the order in time".to_string())
+        })?
+    }
+
+    async fn preview_order_once(
+        &self,
+        request: &OrderRequest,
+        requested_account: &str,
+    ) -> Result<OrderPreviewResponse, GatewayError> {
+        let (client, accounts) = self.connect_for_account(Some(requested_account)).await?;
+        let account = select_account(&accounts, Some(requested_account))?;
+        let details = order_contract_details(&client, request).await?;
+        let order = build_what_if_order(request, &account);
+        // Orders take their ids under this lock too, so the two never share
+        // one; their readers ignore a what-if answer all the same.
+        let (order_id, subscription) = {
+            let _operation = self.operation.lock().await;
+            let order_id = provider_timeout(ORDER_SUBMISSION_TIMEOUT, "next order id", async {
+                client
+                    .next_valid_order_id()
+                    .await
+                    .map_err(|error| provider_error("next order id", error))
+            })
+            .await?;
+            let subscription = provider_timeout(ORDER_SUBMISSION_TIMEOUT, "order preview", async {
+                client
+                    .place_order(order_id, &details.contract, &order)
+                    .await
+                    .map_err(|error| provider_error("order preview", error))
+            })
+            .await?;
+            (order_id, subscription)
+        };
+        let state = tokio::time::timeout(ORDER_PREVIEW_RESPONSE_TIMEOUT, async {
+            let mut responses = subscription.filter_data();
+            while let Some(response) = responses.next().await {
+                match response.map_err(|error| provider_error("order preview", error))? {
+                    PlaceOrder::OpenOrder(data) if data.order_id == order_id => {
+                        return Ok(data.order_state);
+                    }
+                    _ => {}
+                }
+            }
+            Err(GatewayError::Provider(
+                "IBKR ended the order preview without an estimate".to_string(),
+            ))
+        })
+        .await
+        .map_err(|_| {
+            GatewayError::Provider("IBKR did not estimate the order in time".to_string())
+        })??;
+        Ok(order_preview_response(account, state))
     }
 
     /// Reconcile one earlier submission by its exact caller-generated order reference.
@@ -1961,24 +2375,7 @@ impl Gateway {
     ) -> Result<PreparedOrder, GatewayError> {
         let (client, accounts) = self.connect_for_account(Some(requested_account)).await?;
         let account = select_account(&accounts, Some(requested_account))?;
-        let contract = match request.instrument_kind {
-            InstrumentKind::Stock => {
-                let conid = request.instrument.parse::<i64>().ok();
-                resolve_stock_contract(&client, &request.instrument, conid).await?
-            }
-            InstrumentKind::Option => {
-                let conid = request
-                    .instrument
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| {
-                        GatewayError::Input("option instrument must be an IBKR conid".to_string())
-                    })?;
-                resolve_contract_id(&client, option_order_query(conid)?).await?
-            }
-        };
-        let details = first_contract_details(&client, &contract).await?;
+        let details = order_contract_details(&client, request).await?;
         // A stop-limit or limit-if-touched order carries both prices, and
         // IBKR rejects either one off the contract's price increment.
         let prices = [
@@ -2054,27 +2451,67 @@ impl Gateway {
         .map_err(|reason| GatewayError::Input(format!("IBKR linked exit refused: {reason}")))
     }
 
+    /// Return the shared client and its managed accounts, connecting first
+    /// when there is no live client serving the requested account.
+    ///
+    /// A connected client is reused with its last account list, asked of IB
+    /// Gateway again only once that list is older than
+    /// [`MANAGED_ACCOUNTS_REFRESH`] or lacks the requested account. A refresh
+    /// that fails or times out keeps the client and its last list: the
+    /// socket is still up, and replacing the client would end every quote,
+    /// candle, balance and order-event stream on it. Only a disconnected
+    /// client, or a fresh list without the requested account, is replaced.
     async fn connect_for_account(
         &self,
         requested_account: Option<&str>,
     ) -> Result<(Arc<Client>, Vec<String>), GatewayError> {
         let mut active = self.active.lock().await;
-        if let Some(current) = active.as_ref()
-            && current.is_connected()
-            && let Ok(accounts) = load_managed_accounts(current).await
-            && account_matches(&accounts, requested_account)
+        if let Some(current) = active.as_mut()
+            && current.client.is_connected()
         {
-            return Ok((Arc::clone(current), accounts));
+            if current.accounts_checked_at.elapsed() >= MANAGED_ACCOUNTS_REFRESH
+                || !account_matches(&current.accounts, requested_account)
+            {
+                match load_managed_accounts(&current.client).await {
+                    Ok(accounts) if !accounts.is_empty() => {
+                        current.accounts = accounts;
+                        current.failed_account_refreshes = 0;
+                    }
+                    _ => current.failed_account_refreshes += 1,
+                }
+                current.accounts_checked_at = tokio::time::Instant::now();
+            }
+            if current.failed_account_refreshes < MAX_FAILED_ACCOUNT_REFRESHES
+                && account_matches(&current.accounts, requested_account)
+            {
+                return Ok((Arc::clone(&current.client), current.accounts.clone()));
+            }
         }
         if let Some(current) = active.take() {
-            current.disconnect().await;
+            tracing::warn!(
+                connected = current.client.is_connected(),
+                failed_account_refreshes = current.failed_account_refreshes,
+                "replacing the shared IB Gateway connection"
+            );
+            current.client.disconnect().await;
         }
         let (client, accounts) = self
             .connect_new_for_account(requested_account, self.config.client_id)
             .await?;
-        *active = Some(Arc::clone(&client));
+        // Taken before the client is published, so a caller cancelled from
+        // here on cannot leave the new client watched by the old watch.
+        let mut server_link = self.server_link.lock().await;
+        *active = Some(ActiveClient {
+            client: Arc::clone(&client),
+            accounts: accounts.clone(),
+            accounts_checked_at: tokio::time::Instant::now(),
+            failed_account_refreshes: 0,
+            generation: self
+                .connection_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        });
         // Each connection gets its own watch, so a reconnect starts clean.
-        *self.server_link.lock().await = ServerLinkWatch::start(&client);
+        *server_link = ServerLinkWatch::start(&client);
         Ok((client, accounts))
     }
 
@@ -2130,11 +2567,146 @@ impl Gateway {
         )))
     }
 
-    async fn reset_connection(&self) {
-        if let Some(client) = self.active.lock().await.take() {
-            client.disconnect().await;
+    /// Run one read on the shared connection, retrying it once only when
+    /// that connection itself dropped.
+    ///
+    /// A read that times out, or fails while the connection stays up, fails
+    /// alone: discarding the connection for it would end every quote, candle,
+    /// balance and order-event stream on it and fail the account-state read
+    /// in flight, which the terminal showed as all positions dropping and
+    /// reloading. After an availability failure the read is retried when the
+    /// shared client is no longer connected, or has been replaced since the
+    /// read started (another read may already have reconnected); the retry's
+    /// connection lookup then opens or reuses the new client. Reads take no
+    /// operation lock, so none of them waits behind, or delays, an order.
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - Starts one attempt of the read.
+    ///
+    /// # Returns
+    ///
+    /// The first attempt's result, or the retry's after the connection dropped.
+    async fn read_reconnecting_once<T, F, Fut>(&self, read: F) -> Result<T, GatewayError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, GatewayError>>,
+    {
+        let before = self.shared_client().await;
+        match read().await {
+            Err(error @ GatewayError::Unavailable(_))
+                if connection_dropped(before, self.shared_client().await) =>
+            {
+                tracing::warn!(%error, "IBKR read lost its connection; retrying on a new one");
+                read().await
+            }
+            result => result,
         }
     }
+
+    /// The shared client's generation and whether it is connected, or none
+    /// when there is no shared client.
+    async fn shared_client(&self) -> Option<(u64, bool)> {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .map(|current| (current.generation, current.client.is_connected()))
+    }
+}
+
+/// Whether a read's connection dropped while it ran.
+///
+/// # Arguments
+///
+/// * `before` - Shared client generation and connected state before the read.
+/// * `after` - The same after the read failed.
+///
+/// # Returns
+///
+/// True when there is no connected shared client now, or when the connected
+/// one replaced the client the read started on.
+fn connection_dropped(before: Option<(u64, bool)>, after: Option<(u64, bool)>) -> bool {
+    match after {
+        None | Some((_, false)) => true,
+        Some((generation, true)) => {
+            before.is_some_and(|(previous, connected)| connected && previous != generation)
+        }
+    }
+}
+
+/// Normalize IBKR's what-if order state into the bridge's preview.
+///
+/// IBKR marks an amount it did not compute with `f64::MAX`; older Gateway
+/// wire formats can deliver that sentinel as a huge finite number, so any
+/// non-finite or implausibly large amount is dropped.
+fn order_preview_response(account: String, state: OrderState) -> OrderPreviewResponse {
+    let amount = |value: Option<f64>| value.filter(|value| value.is_finite() && value.abs() < 1e15);
+    let text = |value: &str| {
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    };
+    // IBKR explains a check it would refuse in either field.
+    let warning = text(&state.warning_text)
+        .or_else(|| text(&state.reject_reason))
+        .map(|warning| warning.chars().take(MAX_PREVIEW_WARNING_CHARS).collect());
+    OrderPreviewResponse {
+        version: PROTOCOL_VERSION,
+        account_ref: account,
+        commission: amount(state.commission),
+        min_commission: amount(state.minimum_commission),
+        max_commission: amount(state.maximum_commission),
+        commission_currency: text(&state.commission_currency),
+        initial_margin_change: amount(state.initial_margin_change),
+        initial_margin_after: amount(state.initial_margin_after),
+        maintenance_margin_change: amount(state.maintenance_margin_change),
+        maintenance_margin_after: amount(state.maintenance_margin_after),
+        equity_with_loan_after: amount(state.equity_with_loan_after),
+        margin_currency: text(&state.margin_currency),
+        warning,
+    }
+}
+
+/// Resolve the IBKR contract an order request names.
+///
+/// # Errors
+///
+/// Returns an input error for an option instrument that is not a conid, and
+/// the provider or contract error of a lookup that finds no single contract.
+async fn order_contract_details(
+    client: &Arc<Client>,
+    request: &OrderRequest,
+) -> Result<ContractDetails, GatewayError> {
+    let contract = match request.instrument_kind {
+        InstrumentKind::Stock => {
+            let conid = request.instrument.parse::<i64>().ok();
+            resolve_stock_contract(client, &request.instrument, conid).await?
+        }
+        InstrumentKind::Option => {
+            let conid = request
+                .instrument
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| {
+                    GatewayError::Input("option instrument must be an IBKR conid".to_string())
+                })?;
+            resolve_contract_id(client, option_order_query(conid)?).await?
+        }
+    };
+    first_contract_details(client, &contract).await
+}
+
+/// Why a history read ran out of [`HISTORY_READ_BUDGET`], waiting for its
+/// turn or for IBKR. A candle read reports it as a provider error, since the
+/// session still answers other reads; a stream setup reports it as
+/// unavailable, so the stream retries on its normal backoff instead of the
+/// longer wait after an IBKR rejection.
+fn history_budget_exceeded(label: &str) -> String {
+    format!(
+        "IBKR {label} did not finish within {} seconds; earlier history requests or IBKR's history pacing are holding it up",
+        HISTORY_READ_BUDGET.as_secs()
+    )
 }
 
 async fn provider_timeout<T, F>(
@@ -2151,7 +2723,14 @@ where
 }
 
 async fn load_managed_accounts(client: &Arc<Client>) -> Result<Vec<String>, GatewayError> {
-    provider_timeout(MANAGED_ACCOUNTS_TIMEOUT, "managed accounts", async {
+    load_managed_accounts_within(client, MANAGED_ACCOUNTS_TIMEOUT).await
+}
+
+async fn load_managed_accounts_within(
+    client: &Arc<Client>,
+    timeout: Duration,
+) -> Result<Vec<String>, GatewayError> {
+    provider_timeout(timeout, "managed accounts", async {
         client
             .managed_accounts()
             .await
@@ -2254,8 +2833,7 @@ async fn resolve_stock_contract(
         return resolve_contract_id(client, stock_conid_query(conid)?).await;
     }
     let query = Contract::stock(normalized_symbol(symbol)?).build();
-    let details = client
-        .contract_details(&query)
+    let details = contract_details(client, &query)
         .await
         .map_err(|error| contract_lookup_error("stock contract details", error))?;
     details
@@ -2267,6 +2845,32 @@ async fn resolve_stock_contract(
         })
         .map(|details| details.contract)
         .ok_or_else(|| GatewayError::Contract(format!("IBKR did not resolve stock {symbol}")))
+}
+
+/// Resolves the stock contract a candle read or stream setup requests, routed
+/// for historical data.
+///
+/// The lookup is bounded because candle work holds the history lock while it
+/// runs, and the shared connection is kept through a slow read: a lookup IB
+/// Gateway never answers would otherwise hold the lock for good, and every
+/// later IBKR candle load would time out behind it.
+///
+/// # Errors
+///
+/// Returns an availability error when IBKR does not answer within
+/// `READ_TIMEOUT`, and the lookup's own error otherwise.
+async fn history_stock_contract(
+    client: &Arc<Client>,
+    symbol: &str,
+    conid: Option<i64>,
+) -> Result<Contract, GatewayError> {
+    provider_timeout(
+        READ_TIMEOUT,
+        "stock contract details",
+        resolve_stock_contract(client, symbol, conid),
+    )
+    .await
+    .map(route_stock_market_data_contract)
 }
 
 /// Replaces IBKR's non-queryable stock display venue with SMART routing.
@@ -2375,6 +2979,24 @@ impl StockQuoteState {
         true
     }
 
+    /// Forgets the market-data mode and every price of a replaced line, so
+    /// it starts like a fresh one: nothing is published until the new
+    /// line's mode is known and it has a price.
+    fn forget_mode_and_prices(&mut self) {
+        self.reported_type = None;
+        self.delayed_ticks = false;
+        self.previous_close = None;
+        self.clear_prices();
+    }
+
+    /// Drops the bid, ask, last and last-trade time.
+    fn clear_prices(&mut self) {
+        self.bid = None;
+        self.ask = None;
+        self.last = None;
+        self.last_trade_at_ms = None;
+    }
+
     fn prices(&self) -> StockQuotePrices {
         (
             self.bid,
@@ -2400,6 +3022,13 @@ impl StockQuoteState {
                 if data_type != MarketDataType::Unknown {
                     self.reported_type = Some(data_type);
                     self.delayed_ticks = false;
+                    if type_before.is_some_and(is_delayed_quote)
+                        && !self.data_type().is_some_and(is_delayed_quote)
+                    {
+                        // Delayed prices are minutes old: they must not
+                        // pass for the new mode's until its own ticks land.
+                        self.clear_prices();
+                    }
                 }
             }
             TickTypes::String(value)
@@ -2594,18 +3223,25 @@ enum StockQuoteWait {
     Ended,
 }
 
-/// Waits for the next changed quote, replacing a live line that went idle.
+/// Waits for the next changed quote, replacing a live line that went idle
+/// and requesting a delayed line again on `delayed_recheck`'s schedule.
+///
+/// A delayed line that is requested again forgets its mode and prices, so
+/// the new line publishes nothing until its own mode is known.
 ///
 /// An idle line is not an outage: it is resubscribed in place and the wait
-/// continues, so consumers see no unavailable update. Only a failed
-/// resubscribe ends the wait, with that failure.
-async fn next_stock_quote_resubscribing_idle<L, Ns, N>(
+/// continues, so consumers see no unavailable update. A delayed line is
+/// resubscribed the same way, so IBKR serves it live once the account's
+/// live data is available again (see [`DELAYED_QUOTE_RECHECK_INTERVAL`]).
+/// Only a failed resubscribe ends the wait, with that failure.
+async fn next_stock_quote_resubscribing<L, Ns, N>(
     line: &mut L,
     mut notices: Ns,
     state: &mut StockQuoteState,
     rules: &mut QuoteRules,
     mut now_ms: N,
     idle_timeout: Duration,
+    delayed_recheck: &mut DelayedQuoteRecheck,
 ) -> Option<Result<StockQuote, GatewayError>>
 where
     L: StockQuoteLine,
@@ -2616,8 +3252,10 @@ where
     enum Woke {
         Rules(Result<(), tokio::sync::watch::error::RecvError>),
         Ticks(StockQuoteWait),
+        DelayedRecheck,
     }
     loop {
+        let recheck_at = delayed_recheck.deadline_for(state.data_type());
         // Only the tick wait races the rules: it is cancel-safe (an applied
         // tick stays in the state, an unread one in the stream). A started
         // resubscribe is never raced, because dropping it after the old line
@@ -2627,6 +3265,8 @@ where
             wait = next_stock_quote(line.ticks(), &mut notices, state, &mut now_ms, idle_timeout) => {
                 Woke::Ticks(wait)
             }
+            () = tokio::time::sleep_until(recheck_at.unwrap_or_else(tokio::time::Instant::now)),
+                if recheck_at.is_some() => Woke::DelayedRecheck,
         };
         match woke {
             Woke::Rules(Err(_)) => rules.open = false,
@@ -2649,7 +3289,187 @@ where
                     return Some(Err(error));
                 }
             }
+            Woke::DelayedRecheck => {
+                delayed_recheck.fired();
+                if let Err(error) = line.resubscribe().await {
+                    return Some(Err(error));
+                }
+                // The new line's mode report classifies its own ticks.
+                state.forget_mode_and_prices();
+            }
         }
+    }
+}
+
+/// Sends one regulatory snapshot request for a stock in real-time mode.
+///
+/// Real-time mode (`reqMarketDataType(1)`) keeps IBKR from falling back to
+/// delayed data; an account that cannot have live data gets IBKR's refusal
+/// instead. The mode lock is released before the ticks are collected.
+///
+/// # Errors
+///
+/// Returns an availability error when the mode lock or the request does not
+/// complete within `QUOTE_TIMEOUT`, or the provider error either step failed
+/// with.
+async fn request_stock_quote_snapshot(
+    client: &Client,
+    market_data_mode: &Mutex<()>,
+    contract: &Contract,
+) -> Result<Subscription<TickTypes>, GatewayError> {
+    let held = lock_market_data_mode(market_data_mode).await?;
+    send_market_data_request(
+        client,
+        &held,
+        MarketDataType::Realtime,
+        "stock quote snapshot",
+        client
+            .market_data(contract)
+            .snapshot()
+            .regulatory_snapshot()
+            .subscribe(),
+    )
+    .await
+}
+
+/// How a stock quote snapshot's collection ended.
+#[derive(Debug, PartialEq)]
+enum SnapshotEnd {
+    /// IBKR ended the snapshot (`tickSnapshotEnd`, or the stream closed).
+    Ended,
+    /// A live bid and ask arrived, so the rest was not waited for.
+    Complete,
+    /// The deadline passed after some live price arrived: a one-sided or
+    /// last-only book that IBKR would end only after its own wait.
+    Deadline,
+}
+
+/// IBKR data advisories that mean no live data follows a real-time
+/// request: 10089 (the API needs an additional subscription; delayed data is
+/// available) and 10167 (displaying delayed data instead).
+const NO_LIVE_DATA_ADVISORY_CODES: [i32; 2] = [10089, 10167];
+
+/// Collects one stock quote snapshot's ticks into `state`.
+///
+/// Collection stops at IBKR's snapshot end, or as soon as the book has a
+/// positive bid and ask from non-delayed ticks: IBKR can take up to eleven
+/// seconds to end a snapshot whose other fields never arrive, and an order
+/// is waiting on it. At `timeout` the prices collected so far are kept when
+/// there are any, so a one-sided book still prices. Farm-status warnings
+/// and other advisories are skipped; connectivity notices reach only the
+/// connection's notice stream, so a lost Gateway shows as the deadline.
+///
+/// # Errors
+///
+/// Returns a provider error carrying IBKR's own message for an error notice
+/// (a competing live session, an unknown contract) or an advisory saying no
+/// live data follows (a missing subscription), a provider error for a failed
+/// stream, and an availability error when the deadline passes before any
+/// price arrived.
+async fn collect_stock_quote_snapshot<S, N>(
+    stream: &mut S,
+    state: &mut StockQuoteState,
+    mut now_ms: N,
+    timeout: Duration,
+) -> Result<SnapshotEnd, GatewayError>
+where
+    S: Stream<Item = Result<SubscriptionItem<TickTypes>, ibapi::Error>> + Unpin,
+    N: FnMut() -> i64,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let Ok(item) = tokio::time::timeout_at(deadline, stream.next()).await else {
+            let priced = [state.bid, state.ask, state.last]
+                .iter()
+                .any(|price| price.is_some_and(|price| price > 0.0));
+            return if priced {
+                Ok(SnapshotEnd::Deadline)
+            } else {
+                Err(GatewayError::Unavailable(
+                    "IBKR stock quote snapshot timed out".to_string(),
+                ))
+            };
+        };
+        let notice = match item {
+            None | Some(Ok(SubscriptionItem::Data(TickTypes::SnapshotEnd))) => {
+                return Ok(SnapshotEnd::Ended);
+            }
+            Some(Ok(SubscriptionItem::Data(tick))) => {
+                state.apply(tick, now_ms());
+                if !state.delayed_ticks
+                    && state.bid.is_some_and(|bid| bid > 0.0)
+                    && state.ask.is_some_and(|ask| ask > 0.0)
+                {
+                    return Ok(SnapshotEnd::Complete);
+                }
+                continue;
+            }
+            Some(Ok(SubscriptionItem::Notice(notice)) | Err(ibapi::Error::Notice(notice))) => {
+                notice
+            }
+            Some(Err(error)) => return Err(provider_error("stock quote snapshot", error)),
+        };
+        let informational = matches!(
+            notice.category(),
+            NoticeCategory::Warning
+                | NoticeCategory::DataAdvisory
+                | NoticeCategory::Cancellation
+                | NoticeCategory::SystemMessage
+        );
+        if informational && !NO_LIVE_DATA_ADVISORY_CODES.contains(&notice.code) {
+            continue;
+        }
+        return Err(GatewayError::Provider(format!(
+            "IBKR refused a live snapshot ({}): {}",
+            notice.code,
+            notice.message.trim()
+        )));
+    }
+}
+
+/// The live quote a collected snapshot priced, or why it cannot be one.
+///
+/// The snapshot is requested in real-time mode, so its plain ticks are
+/// live even when IBKR sends no mode report; a delayed tick or a non-live
+/// mode report means IBKR did not serve live data after all.
+///
+/// # Errors
+///
+/// Returns a provider error for delayed or frozen data, and a contract
+/// error when the snapshot carried no bid, ask or last.
+fn live_snapshot_quote(mut state: StockQuoteState) -> Result<StockQuote, GatewayError> {
+    if state.reported_type.is_none() && !state.delayed_ticks {
+        state.reported_type = Some(MarketDataType::Realtime);
+    }
+    // Unreachable after the default above; an unknown mode is never live.
+    let data_type = state.data_type().unwrap_or(QuoteDataType::Delayed);
+    if data_type != QuoteDataType::Live {
+        return Err(GatewayError::Provider(format!(
+            "IBKR answered the stock quote snapshot with {} data",
+            quote_data_type_label(data_type)
+        )));
+    }
+    let has_price = [state.bid, state.ask, state.last]
+        .iter()
+        .any(|price| price.is_some_and(|price| price > 0.0));
+    if !has_price {
+        return Err(GatewayError::Contract(format!(
+            "IBKR returned no bid, ask or last for {}",
+            state.symbol
+        )));
+    }
+    state.quote().ok_or_else(|| {
+        GatewayError::Contract(format!("IBKR returned no quote for {}", state.symbol))
+    })
+}
+
+/// Human label of a market-data mode for messages.
+fn quote_data_type_label(data_type: QuoteDataType) -> &'static str {
+    match data_type {
+        QuoteDataType::Live => "live",
+        QuoteDataType::Frozen => "frozen",
+        QuoteDataType::Delayed => "delayed",
+        QuoteDataType::DelayedFrozen => "delayed frozen",
     }
 }
 
@@ -2763,8 +3583,7 @@ async fn resolve_contract_id(
     client: &Arc<Client>,
     query: Contract,
 ) -> Result<Contract, GatewayError> {
-    let details = client
-        .contract_details(&query)
+    let details = contract_details(client, &query)
         .await
         .map_err(|error| contract_lookup_error("contract details", error))?;
     details
@@ -2788,8 +3607,7 @@ async fn option_contract_details(
 ) -> Result<ContractDetails, GatewayError> {
     let query = option_quote_query(conid)?;
     let contract_id = query.contract_id;
-    client
-        .contract_details(&query)
+    contract_details(client, &query)
         .await
         .map_err(|error| contract_lookup_error("option contract details", error))?
         .into_iter()
@@ -2800,12 +3618,55 @@ async fn option_contract_details(
         .ok_or_else(|| GatewayError::Contract(format!("IBKR did not resolve option conid {conid}")))
 }
 
+/// Requests contract details and keeps only the date in each non-bond
+/// contract's `last_trade_date_or_contract_month`.
+///
+/// IB Gateway sends that field as `YYYYMMDD HH:MM:SS Zone` for options
+/// (`20261127 13:15:00 US/Eastern`). IBKR's own clients split it on decode,
+/// but `ibapi` does so only for bonds, and a contract sent back with the
+/// suffix is rejected (error 10372), which failed every option quote and
+/// order. Every lookup goes through here, and open-order contracts that are
+/// placed again are trimmed in `linked_exits::working_orders`.
+///
+/// # Errors
+///
+/// Returns the `ibapi` error when the contract-details request fails.
+async fn contract_details(
+    client: &Arc<Client>,
+    query: &Contract,
+) -> Result<Vec<ContractDetails>, ibapi::Error> {
+    let mut details = client.contract_details(query).await?;
+    for entry in &mut details {
+        normalize_last_trade_date(&mut entry.contract);
+    }
+    Ok(details)
+}
+
+/// Trims a non-bond `last_trade_date_or_contract_month` to its leading
+/// date or contract month; see [`contract_details`].
+///
+/// Splits like IBKR's reference clients: on `-` when present, otherwise on
+/// whitespace.
+fn normalize_last_trade_date(contract: &mut Contract) {
+    if contract.security_type == SecurityType::Bond {
+        return;
+    }
+    let raw = &contract.last_trade_date_or_contract_month;
+    let date = if raw.contains('-') {
+        raw.split('-').next().unwrap_or("")
+    } else {
+        raw.split_whitespace().next().unwrap_or("")
+    };
+    if date.len() != raw.len() {
+        contract.last_trade_date_or_contract_month = date.to_string();
+    }
+}
+
 async fn first_contract_details(
     client: &Arc<Client>,
     contract: &Contract,
 ) -> Result<ContractDetails, GatewayError> {
-    client
-        .contract_details(contract)
+    contract_details(client, contract)
         .await
         .map_err(|error| provider_error("contract details", error))?
         .into_iter()
@@ -2884,12 +3745,19 @@ fn history_duration(from: Option<i64>, to: Option<i64>, fallback_ms: i64) -> His
     }
 }
 
+/// The end of a history request: the caller's bound, never later than now.
+///
+/// Charts ask through the forming candle's close, which lies in the future;
+/// IBKR's end time names data that exists, so a later bound is read as now.
 fn history_end(to: Option<i64>) -> Result<OffsetDateTime, GatewayError> {
+    let now = OffsetDateTime::now_utc();
     match to {
-        Some(to) => OffsetDateTime::from_unix_timestamp(to / 1_000).map_err(|error| {
-            GatewayError::Input(format!("invalid historical end timestamp: {error}"))
-        }),
-        None => Ok(OffsetDateTime::now_utc()),
+        Some(to) => OffsetDateTime::from_unix_timestamp(to / 1_000)
+            .map(|end| end.min(now))
+            .map_err(|error| {
+                GatewayError::Input(format!("invalid historical end timestamp: {error}"))
+            }),
+        None => Ok(now),
     }
 }
 
@@ -2931,13 +3799,11 @@ async fn load_smart_option_chain(
     underlying: &Contract,
     symbol: &str,
 ) -> Result<Option<SelectedOptionChain>, GatewayError> {
+    // The builder's exchange is IBKR's `futFopExchange`, a futures-option
+    // filter; a stock underlying leaves it unset to list every exchange.
     let subscription = client
-        .option_chain(
-            symbol,
-            STOCK_OPTION_FUT_FOP_EXCHANGE,
-            SecurityType::Stock,
-            underlying.contract_id,
-        )
+        .option_chain(symbol, SecurityType::Stock, underlying.contract_id)
+        .subscribe()
         .await
         .map_err(|error| provider_error("option chain parameters", error))?;
     let mut data = subscription.filter_data();
@@ -2967,21 +3833,45 @@ fn select_smart_option_chain(chains: Vec<OptionChain>) -> Option<SelectedOptionC
         })
 }
 
-fn nearest_expiry(values: &[String]) -> Result<String, GatewayError> {
+/// The chain's unexpired expiries, nearest first, each with IBKR's own value.
+fn listed_expiries(values: &[String]) -> Vec<(NaiveDate, String)> {
     let today = Utc::now().date_naive();
-    values
+    let mut listed = values
         .iter()
         .filter_map(|value| {
             NaiveDate::parse_from_str(value.trim(), "%Y%m%d")
                 .ok()
                 .filter(|date| *date >= today)
-                .map(|date| (date, value.clone()))
+                .map(|date| (date, value.trim().to_string()))
         })
-        .min_by_key(|(date, _)| *date)
-        .map(|(_, value)| value)
-        .ok_or_else(|| {
-            GatewayError::Contract("IBKR returned no nonexpired option expiry".to_string())
+        .collect::<Vec<_>>();
+    listed.sort();
+    listed.dedup_by_key(|(date, _)| *date);
+    listed
+}
+
+/// Keep the contracts on the `per_side` nearest resolved strikes each side of
+/// `price`; the rest were candidates for an expiry that lists fewer strikes.
+fn keep_nearest_listed_strikes(
+    contracts: Vec<ContractDetails>,
+    price: f64,
+    per_side: usize,
+) -> Vec<ContractDetails> {
+    // A call and a put share each strike, which must count once per side.
+    let mut listed = contracts
+        .iter()
+        .map(|details| details.contract.strike)
+        .collect::<Vec<_>>();
+    listed.sort_by(f64::total_cmp);
+    listed.dedup_by(|left, right| left.total_cmp(right).is_eq());
+    let kept = select_strikes(&listed, price, per_side);
+    contracts
+        .into_iter()
+        .filter(|details| {
+            kept.iter()
+                .any(|strike| strike.total_cmp(&details.contract.strike).is_eq())
         })
+        .collect()
 }
 
 fn select_strikes(values: &[f64], price: f64, per_side: usize) -> Vec<f64> {
@@ -3017,8 +3907,7 @@ async fn resolve_option_contract(
     let mut query = Contract::option(symbol, expiry, strike, right);
     query.trading_class = trading_class.to_string();
     query.multiplier = multiplier.to_string();
-    let details = client
-        .contract_details(&query)
+    let details = contract_details(client, &query)
         .await
         .map_err(|error| contract_lookup_error("option contract details", error))?;
     details
@@ -3060,8 +3949,16 @@ struct MarketQuote {
     open_interest: Option<f64>,
     delta: Option<f64>,
     delayed: bool,
+    /// Whether a plain (not delayed) positive bid or ask arrived. Delayed
+    /// data comes as IBKR's delayed tick types, so such a book is live (or
+    /// frozen) even when delayed greeks or volume arrived with it.
+    live_book: bool,
     partial_entitlement: bool,
     quote_timestamp_ms: i64,
+    /// The quoted option's right. IB Gateway sends an option both call and
+    /// put open-interest and volume ticks, one of them zero, so only the
+    /// ticks for this right are kept.
+    right: Option<OptionRight>,
 }
 
 impl MarketQuote {
@@ -3113,7 +4010,10 @@ async fn snapshot_quote(
         .await?
     };
     let deadline = tokio::time::Instant::now() + QUOTE_TIMEOUT;
-    let mut quote = MarketQuote::default();
+    let mut quote = MarketQuote {
+        right: if option { contract.right } else { None },
+        ..MarketQuote::default()
+    };
     loop {
         let item = match tokio::time::timeout_at(deadline, subscription.next()).await {
             Ok(Some(item)) => item,
@@ -3129,15 +4029,7 @@ async fn snapshot_quote(
             Ok(SubscriptionItem::Data(TickTypes::SnapshotEnd)) => break,
             Ok(SubscriptionItem::Data(tick)) => apply_tick(&mut quote, tick),
             Ok(SubscriptionItem::Notice(notice)) => {
-                if matches!(notice.category(), NoticeCategory::DataAdvisory) {
-                    quote.delayed = true;
-                } else if option && apply_partial_option_notice(&mut quote, &notice) {
-                } else if matches!(notice.category(), NoticeCategory::Error) {
-                    return Err(GatewayError::Provider(format!(
-                        "IBKR {label} failed: {}",
-                        notice.message
-                    )));
-                }
+                apply_quote_notice(&mut quote, &notice, option, label)?;
             }
             Err(ibapi::Error::Notice(notice))
                 if option && apply_partial_option_notice(&mut quote, &notice) => {}
@@ -3153,9 +4045,43 @@ async fn snapshot_quote(
     Ok(quote)
 }
 
+/// Applies one notice from a quote stream.
+///
+/// An option notice of partial entitlement makes the quote non-tradable. An
+/// option is marked delayed only by IBKR's no-live-data advisories (10089,
+/// 10167); its other advisories (a market-depth reset, a farm notice) leave a
+/// live bid and ask live, since a live quote tagged delayed would be bought
+/// as an uncapped market order when delayed buys are allowed. A stock
+/// snapshot keeps treating every data advisory as delayed.
+///
+/// # Errors
+///
+/// Returns a provider error for an error notice.
+fn apply_quote_notice(
+    quote: &mut MarketQuote,
+    notice: &ibapi::Notice,
+    option: bool,
+    label: &str,
+) -> Result<(), GatewayError> {
+    if option && apply_partial_option_notice(quote, notice) {
+        return Ok(());
+    }
+    match notice.category() {
+        NoticeCategory::DataAdvisory => {
+            quote.delayed |= !option || NO_LIVE_DATA_ADVISORY_CODES.contains(&notice.code);
+            Ok(())
+        }
+        NoticeCategory::Error => Err(GatewayError::Provider(format!(
+            "IBKR {label} failed: {}",
+            notice.message
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Records whether an option notice permits only a non-tradable partial quote.
 fn apply_partial_option_notice(quote: &mut MarketQuote, notice: &ibapi::Notice) -> bool {
-    if notice.code != PARTIAL_OPTION_MARKET_DATA_CODE {
+    if !PARTIAL_OPTION_MARKET_DATA_CODES.contains(&notice.code) {
         return false;
     }
     quote.partial_entitlement = true;
@@ -3163,6 +4089,10 @@ fn apply_partial_option_notice(quote: &mut MarketQuote, notice: &ibapi::Notice) 
 }
 
 /// Returns whether an option stream has every field required for its data mode.
+///
+/// A delayed stream waits for the top of book and a delta (its greeks tick),
+/// which is what a delayed-quote market buy ranks by; its volume and open
+/// interest arrive with the first ticks, and an absent one is not waited for.
 fn option_quote_collection_complete(quote: &MarketQuote) -> bool {
     let top_of_book_complete = quote.bid.is_some()
         && quote.ask.is_some()
@@ -3170,8 +4100,8 @@ fn option_quote_collection_complete(quote: &MarketQuote) -> bool {
         && quote.ask_size.is_some()
         && quote.quote_timestamp_ms > 0;
     top_of_book_complete
-        && (quote.delayed
-            || (quote.volume.is_some() && quote.open_interest.is_some() && quote.delta.is_some()))
+        && quote.delta.is_some()
+        && (quote.delayed || (quote.volume.is_some() && quote.open_interest.is_some()))
 }
 
 fn positive(value: f64) -> Option<f64> {
@@ -3187,35 +4117,54 @@ fn apply_tick(quote: &mut MarketQuote, tick: TickTypes) {
             apply_price(quote, value.price_tick_type, value.price);
             apply_size(quote, value.size_tick_type, value.size);
         }
-        TickTypes::Generic(value) => match value.tick_type {
-            TickType::OptionCallVolume | TickType::OptionPutVolume | TickType::Volume => {
-                quote.volume = positive(value.value);
+        TickTypes::Generic(value) => {
+            if is_other_option_side_tick(quote, &value.tick_type) {
+                return;
             }
-            TickType::OptionCallOpenInterest
-            | TickType::OptionPutOpenInterest
-            | TickType::OpenInterest => {
-                quote.open_interest = positive(value.value);
-            }
-            _ => {}
-        },
-        TickTypes::OptionComputation(value) => {
-            if matches!(
-                value.field,
-                TickType::ModelOption | TickType::BidOption | TickType::AskOption
-            ) {
-                quote.delta = value.delta.filter(|delta| (-1.0..=1.0).contains(delta));
-                if value.field == TickType::ModelOption {
-                    quote.mark = value.option_price.and_then(positive);
+            match value.tick_type {
+                TickType::OptionCallVolume | TickType::OptionPutVolume | TickType::Volume => {
+                    quote.volume = positive(value.value);
                 }
+                TickType::OptionCallOpenInterest
+                | TickType::OptionPutOpenInterest
+                | TickType::OpenInterest => {
+                    quote.open_interest = positive(value.value);
+                }
+                _ => {}
             }
-            if matches!(
+        }
+        TickTypes::OptionComputation(value) => {
+            // Delayed greeks are IBKR's model on the delayed quote: an
+            // account without live option data still gets a delta to rank by.
+            let delayed = matches!(
                 value.field,
                 TickType::DelayedModelOption
                     | TickType::DelayedBidOption
                     | TickType::DelayedAskOption
-            ) {
-                quote.delayed = true;
+            );
+            let model = matches!(
+                value.field,
+                TickType::ModelOption | TickType::DelayedModelOption
+            );
+            if delayed
+                || matches!(
+                    value.field,
+                    TickType::ModelOption | TickType::BidOption | TickType::AskOption
+                )
+            {
+                // IB Gateway often sends a bid or ask computation without a
+                // delta right after the model's, so a tick without one never
+                // clears it, and the model's delta wins over the bid's or ask's.
+                if let Some(delta) = value.delta.filter(|delta| (-1.0..=1.0).contains(delta))
+                    && (model || quote.delta.is_none())
+                {
+                    quote.delta = Some(delta);
+                }
+                if model && let Some(mark) = value.option_price.and_then(positive) {
+                    quote.mark = Some(mark);
+                }
             }
+            quote.delayed |= delayed;
         }
         TickTypes::MarketDataType(data_type) => {
             quote.delayed = matches!(
@@ -3245,8 +4194,14 @@ fn apply_tick(quote: &mut MarketQuote, tick: TickTypes) {
 /// Applies one standalone or combined price tick to a quote accumulator.
 fn apply_price(quote: &mut MarketQuote, tick_type: TickType, price: f64) {
     match tick_type {
-        TickType::Bid => quote.bid = positive(price),
-        TickType::Ask => quote.ask = positive(price),
+        TickType::Bid => {
+            quote.bid = positive(price);
+            quote.live_book |= quote.bid.is_some_and(|bid| bid > 0.0);
+        }
+        TickType::Ask => {
+            quote.ask = positive(price);
+            quote.live_book |= quote.ask.is_some_and(|ask| ask > 0.0);
+        }
         TickType::Last => quote.last = positive(price),
         TickType::MarkPrice => quote.mark = positive(price),
         TickType::Close => quote.close = positive(price),
@@ -3270,8 +4225,26 @@ fn apply_price(quote: &mut MarketQuote, tick_type: TickType, price: f64) {
     }
 }
 
+/// Returns whether a tick is the open interest or volume of the opposite
+/// right to the quoted option; see [`MarketQuote::right`].
+fn is_other_option_side_tick(quote: &MarketQuote, tick_type: &TickType) -> bool {
+    matches!(
+        (quote.right, tick_type),
+        (
+            Some(OptionRight::Call),
+            TickType::OptionPutOpenInterest | TickType::OptionPutVolume
+        ) | (
+            Some(OptionRight::Put),
+            TickType::OptionCallOpenInterest | TickType::OptionCallVolume
+        )
+    )
+}
+
 /// Applies one standalone or combined size tick to a quote accumulator.
 fn apply_size(quote: &mut MarketQuote, tick_type: TickType, size: f64) {
+    if is_other_option_side_tick(quote, &tick_type) {
+        return;
+    }
     match tick_type {
         TickType::BidSize => quote.bid_size = positive(size),
         TickType::AskSize => quote.ask_size = positive(size),
@@ -3346,7 +4319,7 @@ async fn normalize_option_contract(
             Vec::new()
         },
         quote_timestamp_ms: quote.quote_timestamp_ms,
-        delayed: quote.delayed,
+        delayed: option_quote_delayed(&quote),
         can_trade,
     })
 }
@@ -3359,6 +4332,15 @@ fn normalize_option_right(right: Option<OptionRight>) -> Result<OptionContractRi
             "IBKR option contract returned an unsupported right".to_string(),
         )),
     }
+}
+
+/// Whether an option quote is reported delayed: IBKR marked it delayed and
+/// its bid and ask are not live. A live book that arrived with delayed greeks
+/// or volume (an account entitled to only part of the data) is reported live
+/// and, being delayed in part, not tradable, so the web app never buys it as
+/// a delayed quote at market.
+fn option_quote_delayed(quote: &MarketQuote) -> bool {
+    quote.delayed && !quote.live_book
 }
 
 fn option_quote_can_trade(
@@ -3375,7 +4357,7 @@ fn option_quote_can_trade(
 
 /// IBKR market rules, looked up one at a time and kept for the gateway's life.
 ///
-/// `ibapi` 3.3.0 routes market-rule answers by message type, not request id,
+/// `ibapi` routes market-rule answers by message type, not request id,
 /// and `Client::market_rule` returns the first one to arrive. Two lookups in
 /// flight on one client (two quote streams, an option chain's contracts, an
 /// order's validation) could each read the other's rule and price a contract
@@ -3938,12 +4920,16 @@ fn provider_account_matches(provider_account: &str, account_ref: &str) -> bool {
 
 /// Normalize a provider order snapshot into a stable reconciliation status.
 fn reconciled_order_status(order: &OrderData) -> &'static str {
-    match order.order_state.status {
+    match &order.order_state.status {
         OrderStatusKind::Filled => "filled",
         OrderStatusKind::Submitted
         | OrderStatusKind::PreSubmitted
         | OrderStatusKind::PendingCancel => "resting",
-        OrderStatusKind::PendingSubmit | OrderStatusKind::ApiPending => "accepted",
+        // IBKR holds the order, but a status this crate does not model says
+        // nothing about whether it rests or ended.
+        OrderStatusKind::PendingSubmit
+        | OrderStatusKind::ApiPending
+        | OrderStatusKind::Unknown(_) => "accepted",
         OrderStatusKind::Cancelled | OrderStatusKind::ApiCancelled | OrderStatusKind::Inactive
             if order.order.filled_quantity > 0.0 =>
         {
@@ -4054,10 +5040,11 @@ async fn collect_order_snapshot(
     tokio::time::timeout(READ_TIMEOUT, async {
         let mut orders = Vec::new();
         while let Some(update) = updates.next().await {
-            if let Orders::OrderData(order) =
-                update.map_err(|error| provider_error(label, error))?
-            {
-                orders.push(order);
+            match update.map_err(|error| provider_error(label, error))? {
+                // A what-if check ibapi copies to every open-orders reader
+                // was never placed.
+                Orders::OrderData(order) if !order.order.what_if => orders.push(order),
+                Orders::OrderData(_) | Orders::OrderStatus(_) => {}
             }
         }
         Ok::<_, GatewayError>(orders)
@@ -4172,10 +5159,13 @@ async fn collect_account_orders(
         let mut orders = Vec::new();
         while let Some(update) = updates.next().await {
             match update.map_err(|error| provider_error("open orders", error))? {
-                Orders::OrderData(order) if order.order.account == account_ref => {
-                    if order.order_state.status.is_active()
-                        || order.order_state.status == OrderStatusKind::ApiPending
-                    {
+                // A what-if check was never placed, whatever its status says.
+                Orders::OrderData(order)
+                    if order.order.account == account_ref && !order.order.what_if =>
+                {
+                    // A snapshot can repeat an order; its latest report wins.
+                    orders.retain(|listed: &AccountOpenOrder| listed.order_id != order.order_id);
+                    if may_be_working(&order.order_state.status) {
                         orders.push(normalize_account_order(order)?);
                     }
                 }
@@ -4276,14 +5266,18 @@ fn reported_order_type(order: &Order) -> Option<OrderType> {
 
 /// The request time in force that re-places a working order, the inverse of
 /// [`build_order`]: on-open auction orders are requested as `day`. `GTD`,
-/// `DTC` and auction-only time in force are none.
+/// `DTC`, `GTX`, auction-only and unrecognized time in force are none.
 fn reported_time_in_force(tif: &TimeInForce) -> Option<&'static str> {
     match tif {
         TimeInForce::Day | TimeInForce::OnOpen => Some("day"),
-        TimeInForce::GoodTilCanceled => Some("gtc"),
+        TimeInForce::GoodTillCanceled => Some("gtc"),
         TimeInForce::ImmediateOrCancel => Some("ioc"),
         TimeInForce::FillOrKill => Some("fok"),
-        TimeInForce::GoodTilDate | TimeInForce::DayTilCanceled | TimeInForce::Auction => None,
+        TimeInForce::GoodTillDate
+        | TimeInForce::DayTillCanceled
+        | TimeInForce::GoodTillCrossing
+        | TimeInForce::Auction
+        | TimeInForce::Unknown(_) => None,
     }
 }
 
@@ -4375,14 +5369,14 @@ fn cancel_response(
     account_ref: &str,
     order_id: i32,
     ok: bool,
-    status: &str,
+    status: OrderOutcomeStatus,
     message: &str,
 ) -> OrderResponse {
     OrderResponse {
         version: PROTOCOL_VERSION,
         provider: "ibkr",
         ok,
-        status: status.to_string(),
+        status,
         message: message.to_string(),
         account_ref: Some(account_ref.to_string()),
         order_id: Some(order_id.to_string()),
@@ -4428,50 +5422,68 @@ async fn send_cancel(
 }
 
 /// Wait on a sent cancellation's stream for IBKR's definitive answer.
-async fn confirm_cancel(
-    mut events: Subscription<CancelOrder>,
-    deadline: tokio::time::Instant,
-) -> CancelOutcome {
-    tokio::time::timeout_at(deadline, async {
-        while let Some(event) = events.next().await {
-            match event {
-                Ok(SubscriptionItem::Data(CancelOrder::OrderStatus(status))) => {
-                    match status.status {
-                        OrderStatusKind::Cancelled | OrderStatusKind::ApiCancelled => {
-                            return CancelOutcome::Cancelled;
-                        }
-                        OrderStatusKind::Filled => return CancelOutcome::Filled,
-                        OrderStatusKind::Inactive => {
-                            return CancelOutcome::Rejected(
-                                "IBKR reports the order is inactive".to_string(),
-                            );
-                        }
-                        _ => continue,
-                    }
+///
+/// IBKR answers a cancellation with `202` ("Order Canceled") and usually an
+/// order status. `ibapi` delivers the `202` as a notice that leaves the
+/// stream open, so after one the stream only gets [`CANCEL_STATUS_GRACE`]
+/// for a status that could still say otherwise (filled, inactive); without
+/// one the `202` is the answer. Callers that verify by snapshot keep the
+/// rest of their deadline.
+async fn confirm_cancel<S>(mut events: S, deadline: tokio::time::Instant) -> CancelOutcome
+where
+    S: Stream<Item = Result<SubscriptionItem<CancelOrder>, ibapi::Error>> + Unpin,
+{
+    let mut stream_deadline = deadline;
+    let mut cancelled_notice = false;
+    loop {
+        let event = match tokio::time::timeout_at(stream_deadline, events.next()).await {
+            Ok(Some(event)) => event,
+            Ok(None) | Err(_) if cancelled_notice => return CancelOutcome::Cancelled,
+            Ok(None) => {
+                return CancelOutcome::Unknown(
+                    "the cancellation stream ended without a definitive state".to_string(),
+                );
+            }
+            Err(_) => {
+                return CancelOutcome::Unknown(
+                    "the cancellation acknowledgement timed out".to_string(),
+                );
+            }
+        };
+        match event {
+            Ok(SubscriptionItem::Data(CancelOrder::OrderStatus(status))) => match status.status {
+                OrderStatusKind::Cancelled | OrderStatusKind::ApiCancelled => {
+                    return CancelOutcome::Cancelled;
                 }
-                Ok(SubscriptionItem::Notice(notice)) => {
-                    if notice.category() == NoticeCategory::OrderRejection {
-                        return CancelOutcome::Rejected(format!(
-                            "IBKR rejected the cancellation: {}",
-                            notice.message
-                        ));
-                    }
+                OrderStatusKind::Filled => return CancelOutcome::Filled,
+                OrderStatusKind::Inactive => {
+                    return CancelOutcome::Rejected(
+                        "IBKR reports the order is inactive".to_string(),
+                    );
                 }
-                Err(error) => {
-                    return CancelOutcome::Unknown(format!(
-                        "the cancellation event stream failed: {error}"
+                _ => {}
+            },
+            Ok(SubscriptionItem::Notice(notice)) => match notice.category() {
+                NoticeCategory::OrderRejection => {
+                    return CancelOutcome::Rejected(format!(
+                        "IBKR rejected the cancellation: {}",
+                        notice.message
                     ));
                 }
+                NoticeCategory::Cancellation => {
+                    cancelled_notice = true;
+                    stream_deadline =
+                        stream_deadline.min(tokio::time::Instant::now() + CANCEL_STATUS_GRACE);
+                }
+                _ => {}
+            },
+            Err(error) => {
+                return CancelOutcome::Unknown(format!(
+                    "the cancellation event stream failed: {error}"
+                ));
             }
         }
-        CancelOutcome::Unknown(
-            "the cancellation stream ended without a definitive state".to_string(),
-        )
-    })
-    .await
-    .unwrap_or_else(|_| {
-        CancelOutcome::Unknown("the cancellation acknowledgement timed out".to_string())
-    })
+    }
 }
 
 /// Send one cancellation and wait for IBKR's definitive answer.
@@ -4505,19 +5517,23 @@ fn cancel_outcome_response(account: &str, order_id: i32, outcome: CancelOutcome)
             account,
             order_id,
             true,
-            "cancelled",
+            OrderOutcomeStatus::Cancelled,
             "IBKR confirmed the order cancellation",
         ),
         CancelOutcome::Filled => cancel_response(
             account,
             order_id,
             false,
-            "filled",
+            OrderOutcomeStatus::Filled,
             "IBKR reports the order filled before cancellation",
         ),
-        CancelOutcome::Rejected(message) => {
-            cancel_response(account, order_id, false, "rejected", &message)
-        }
+        CancelOutcome::Rejected(message) => cancel_response(
+            account,
+            order_id,
+            false,
+            OrderOutcomeStatus::Rejected,
+            &message,
+        ),
         CancelOutcome::Unknown(detail) => {
             cancel_indeterminate_response(account.to_string(), order_id, &detail)
         }
@@ -4584,7 +5600,7 @@ fn cancel_indeterminate_response(
         &account_ref,
         order_id,
         false,
-        "indeterminate",
+        OrderOutcomeStatus::Indeterminate,
         &format!(
             "IBKR cancellation outcome is unknown because {detail}. Reconcile open orders before retrying"
         ),
@@ -4639,7 +5655,7 @@ fn build_order(request: &OrderRequest, account: &str, order_ref: &str) -> Order 
                 "day" => TimeInForce::Day,
                 "ioc" => TimeInForce::ImmediateOrCancel,
                 "fok" => TimeInForce::FillOrKill,
-                _ => TimeInForce::GoodTilCanceled,
+                _ => TimeInForce::GoodTillCanceled,
             }
         },
         outside_rth: request.outside_rth,
@@ -4651,6 +5667,14 @@ fn build_order(request: &OrderRequest, account: &str, order_ref: &str) -> Order 
         override_percentage_constraints: false,
         advanced_error_override: String::new(),
         ..Default::default()
+    }
+}
+
+/// Build the order [`build_order`] sends, flagged as an IBKR what-if check.
+fn build_what_if_order(request: &OrderRequest, account: &str) -> Order {
+    Order {
+        what_if: true,
+        ..build_order(request, account, &request.customer_order_id)
     }
 }
 
@@ -4721,7 +5745,7 @@ fn build_bracket(
                 order_type: order_type.to_string(),
                 limit_price,
                 aux_price,
-                tif: TimeInForce::GoodTilCanceled,
+                tif: TimeInForce::GoodTillCanceled,
                 // A parent that fills in extended hours needs children that
                 // can fill (take profit) and trigger (stop loss) there too,
                 // or the position is unprotected until the session opens.
@@ -4805,9 +5829,14 @@ async fn read_provider_orders_serialized(
 
 /// Submit one bracket and wait for the parent and every child to settle.
 ///
-/// A leg whose stream a documented informational IBKR message ended (for
-/// example 399, held until the session opens) is read back from IBKR's open
-/// and completed orders once every undecided leg's stream has ended.
+/// A leg that received a documented informational IBKR message (for example
+/// 399, held until the session opens), or that IBKR is ending, and has no
+/// definitive state is read back from IBKR's open and completed orders: once
+/// every undecided leg's stream has ended, or at the acknowledgement deadline
+/// when IBKR kept the stream open without a status. A bracket that a queued
+/// message can still change (see [`BracketTracker::settling`]) is answered
+/// only after [`ORDER_SETTLE_GRACE`] more of the streams, so a 201, a fill or
+/// a child's cancellation queued behind it still counts.
 async fn submit_bracket(
     client: &Arc<Client>,
     contract: &Contract,
@@ -4830,25 +5859,20 @@ async fn submit_bracket(
         subscriptions
             .into_iter()
             .enumerate()
-            .map(|(leg, events)| events.map(move |event| (leg, event)).boxed()),
+            .map(|(leg, events)| events.map(move |item| (leg, bracket_event(item))).boxed()),
     );
-    let finished = tokio::time::timeout(ORDER_ACKNOWLEDGEMENT_TIMEOUT, async {
-        while let Some((leg, item)) = events.next().await {
-            if let Some(outcome) = tracker.apply(leg, bracket_event(item)) {
-                return Some(outcome);
-            }
-            if tracker.streams_exhausted() {
-                break;
-            }
-        }
-        None
-    })
+    let finished = read_bracket_streams(
+        &mut events,
+        &mut tracker,
+        ORDER_ACKNOWLEDGEMENT_TIMEOUT,
+        ORDER_SETTLE_GRACE,
+    )
     .await;
     // Release every leg's order channel so snapshot replies reach the reader.
     drop(events);
     match finished {
-        Ok(Some(outcome)) => outcome,
-        Ok(None) | Err(_) if tracker.needs_follow_up() => {
+        Some(outcome) => outcome,
+        None if tracker.needs_follow_up() => {
             let settled = follow_up(
                 ORDER_FOLLOW_UP_TIMEOUT,
                 || read_provider_orders_serialized(client, snapshots),
@@ -4857,7 +5881,57 @@ async fn submit_bracket(
             .await;
             settled.unwrap_or_else(|| tracker.finish())
         }
-        Ok(None) | Err(_) => tracker.finish(),
+        None => tracker.finish(),
+    }
+}
+
+/// Read a bracket's merged order streams until the tracker can answer.
+///
+/// Once every leg is decided but a queued message can still change one (see
+/// [`BracketTracker::settling`]), reading continues for `settle`. The window
+/// starts again whenever a leg's state changes and never runs past the
+/// acknowledgement deadline; each leg's state only moves up a finite join,
+/// so the restarts are bounded too.
+///
+/// # Arguments
+///
+/// * `events` - Every leg's events, tagged with the leg (0 is the parent).
+/// * `tracker` - The bracket's tracker.
+/// * `acknowledgement` - Longest the streams are read.
+/// * `settle` - Grace window for a settling bracket.
+///
+/// # Returns
+///
+/// The answer once the events decide it, or none when the streams, the
+/// grace window or the acknowledgement deadline ran out first.
+async fn read_bracket_streams<S>(
+    events: &mut S,
+    tracker: &mut BracketTracker,
+    acknowledgement: Duration,
+    settle: Duration,
+) -> Option<OrderResponse>
+where
+    S: Stream<Item = (usize, BracketEvent)> + Unpin,
+{
+    let acknowledgement = tokio::time::Instant::now() + acknowledgement;
+    let mut settle_by = None;
+    loop {
+        let deadline = settle_by.map_or(acknowledgement, |at| acknowledgement.min(at));
+        let Ok(Some((leg, event))) = tokio::time::timeout_at(deadline, events.next()).await else {
+            return None;
+        };
+        let revision = tracker.revision;
+        if let Some(outcome) = tracker.apply(leg, event) {
+            return Some(outcome);
+        }
+        settle_by = match settle_by {
+            _ if !tracker.settling() => None,
+            Some(at) if tracker.revision == revision => Some(at),
+            _ => Some(tokio::time::Instant::now() + settle),
+        };
+        if tracker.streams_exhausted() {
+            return None;
+        }
     }
 }
 
@@ -4870,10 +5944,7 @@ fn bracket_event(item: Result<SubscriptionItem<PlaceOrder>, ibapi::Error>) -> Br
         Err(error) => return BracketEvent::StreamFailed(error.to_string()),
     };
     match classify_order_message(notice.code, &notice.message) {
-        // A cancellation always forces a read-back: the leg's earlier state is stale.
-        OrderMessage::FollowUp(note) if ended_stream || note.is_cancellation() => {
-            BracketEvent::FollowUp(note)
-        }
+        OrderMessage::FollowUp(note) if ended_stream => BracketEvent::FollowUp(note),
         OrderMessage::FollowUp(note) => BracketEvent::Note(note),
         OrderMessage::Rejected(text) => BracketEvent::Rejected(format!("[{}] {text}", notice.code)),
         OrderMessage::Unknown if ended_stream => BracketEvent::StreamFailed(format!(
@@ -4896,11 +5967,12 @@ enum BracketEvent {
     Data(Box<PlaceOrder>),
     /// IBKR rejected this order.
     Rejected(String),
-    /// IBKR attached a documented informational message; the stream continues.
+    /// IBKR attached a documented informational message, or cancelled the
+    /// order (202); the stream continues, but the leg is read back if no
+    /// status settles it.
     Note(ProviderNote),
     /// IBKR attached a documented informational message that ended this
-    /// order's stream, or cancelled it (202), so its state must be read back
-    /// from IBKR.
+    /// order's stream, so its state must be read back from IBKR.
     FollowUp(ProviderNote),
     /// IBKR attached a message this runtime does not classify.
     Unexpected(String),
@@ -4908,11 +5980,23 @@ enum BracketEvent {
     StreamFailed(String),
 }
 
-/// Definitive state reported for one bracket child.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ChildState {
-    Working,
-    Rejected,
+/// One bracket order's lifecycle and what its event stream has shown.
+#[derive(Debug, Default)]
+struct BracketLeg {
+    state: LegState,
+    /// The leg's size and executed quantity; an OCA group reduces a child
+    /// by its sibling's fill.
+    fill: LegFill,
+    /// IBKR attached an informational message, so the leg is read back from
+    /// IBKR if no status settles it.
+    read_back: bool,
+    /// The leg's event stream ended.
+    ended: bool,
+    /// IBKR was ending the leg when a read-back still listed it working, so
+    /// only a final snapshot entry settles it.
+    awaiting_final: bool,
+    /// Why a child is not protecting the position, kept once it fails.
+    detail: Option<String>,
 }
 
 /// Collects parent and child events into one normalized bracket outcome.
@@ -4921,16 +6005,19 @@ struct BracketTracker {
     account: String,
     customer_order_id: String,
     parent_order_id: i32,
-    parent: Option<OrderResponse>,
-    children: Vec<(BracketChild, Option<ChildState>, Option<String>)>,
+    /// IBKR can fill or cancel the parent as soon as it arrives (a market or
+    /// FOK parent, see [`changes_on_arrival`]), so its acknowledgement is
+    /// not its answer.
+    parent_changes_on_arrival: bool,
+    children: Vec<BracketChild>,
+    /// Per leg, 0 is the parent and `n` is `children[n - 1]`.
+    legs: Vec<BracketLeg>,
     /// Documented IBKR messages attached to the parent, kept as details.
     parent_notes: Vec<ProviderNote>,
-    /// Per leg (0 is the parent): an informational message ended its stream.
-    follow_up: Vec<bool>,
-    /// Per leg: IBKR cancelled it (202), so only a final state settles it.
-    cancelled: Vec<bool>,
-    /// Per leg: its event stream ended.
-    ended: Vec<bool>,
+    /// IBKR's rejection message for the parent, kept for a rejected answer.
+    parent_rejection: Option<String>,
+    /// Counts leg state changes, so the caller restarts its grace window.
+    revision: u64,
 }
 
 impl BracketTracker {
@@ -4939,189 +6026,294 @@ impl BracketTracker {
             account: account.to_string(),
             customer_order_id: plan.parent_customer_order_id.clone(),
             parent_order_id: plan.orders[0].order_id,
-            parent: None,
-            children: plan
-                .children
+            parent_changes_on_arrival: changes_on_arrival(&plan.orders[0].order),
+            children: plan.children.clone(),
+            legs: plan
+                .orders
                 .iter()
-                .cloned()
-                .map(|child| (child, None, None))
+                .map(|order| BracketLeg {
+                    fill: LegFill::new(order.order.total_quantity),
+                    ..BracketLeg::default()
+                })
                 .collect(),
             parent_notes: Vec::new(),
-            follow_up: vec![false; plan.children.len() + 1],
-            cancelled: vec![false; plan.children.len() + 1],
-            ended: vec![false; plan.children.len() + 1],
+            parent_rejection: None,
+            revision: 0,
         }
+    }
+
+    /// Fold one provider event into leg `leg`, after taking the size and
+    /// execution it reports (see [`LegFill`]), and count a change.
+    fn fold(&mut self, leg: usize, event: &PlaceOrder) -> Option<LegState> {
+        let order_id = self.order_id(leg);
+        let completes = self.legs[leg].fill.observe(order_id, event);
+        let fact = LegEvent::from_provider(order_id, self.legs[leg].fill.size(), event);
+        let state = fact.map(|fact| self.advance(leg, fact));
+        if completes {
+            return Some(self.advance(leg, LegEvent::Filled));
+        }
+        state
+    }
+
+    /// Fold one fact into leg `leg`'s state and count a change.
+    fn advance(&mut self, leg: usize, fact: LegEvent) -> LegState {
+        let state = self.legs[leg].state.after(fact);
+        if state != self.legs[leg].state {
+            self.legs[leg].state = state;
+            self.revision += 1;
+        }
+        state
+    }
+
+    fn order_id(&self, leg: usize) -> i32 {
+        match leg {
+            0 => self.parent_order_id,
+            child => self.children[child - 1].order_id,
+        }
+    }
+
+    fn reference(&self, leg: usize) -> &str {
+        match leg {
+            0 => &self.customer_order_id,
+            child => &self.children[child - 1].customer_order_id,
+        }
+    }
+
+    /// Whether leg `leg` is decided. A parent IBKR is ending without its
+    /// final quantities is not, even with an answer (an execution with a
+    /// pending cancellation): it is read back until a final status shows
+    /// whether it can still fill.
+    fn settled(&self, leg: usize) -> bool {
+        let state = self.legs[leg].state;
+        let decided = match leg {
+            0 => state.order_outcome().is_some() && !state.is_ending(),
+            _ => state.settles_child(),
+        };
+        decided && !self.legs[leg].awaiting_final
+    }
+
+    /// The parent's response once IBKR has settled it.
+    fn parent_response(&self) -> Option<OrderResponse> {
+        order_state_response(
+            &self.account,
+            &self.customer_order_id,
+            self.parent_order_id,
+            self.legs[0].state,
+            self.parent_rejection.as_deref(),
+        )
+    }
+
+    /// Whether leg `leg`'s decided state can still be changed by a queued
+    /// message: the state [`LegState::awaits_settlement`], the leg is a
+    /// parent that [`changes_on_arrival`] and has only been acknowledged
+    /// (its fill or cancellation usually follows at once), or the leg is a
+    /// child working behind a parent that stopped after a fill, where a
+    /// queued cancellation of the child would leave the position
+    /// unprotected.
+    ///
+    /// A resting bracket (a limit parent accepted and unfilled) is answered
+    /// on its children's first working status: they are only `pending`
+    /// until the parent fills, so no grace window holds the answer. This is
+    /// an accepted boundary: a child IBKR cancels right after its
+    /// `PreSubmitted` can be reported `pending`.
+    fn may_still_change(&self, leg: usize) -> bool {
+        let state = self.legs[leg].state;
+        let acknowledged = matches!(state, LegState::Submitting | LegState::Working);
+        state.awaits_settlement()
+            || (leg == 0 && self.parent_changes_on_arrival && acknowledged)
+            || (leg > 0 && state == LegState::Working && self.legs[0].state.done_after_fill())
+    }
+
+    /// Whether the bracket's answer is known except for a leg that a queued
+    /// message can still change, so the caller reads for a short grace
+    /// window before answering. A parent IBKR did not accept is answered
+    /// without its children, so only its own state counts then.
+    fn settling(&self) -> bool {
+        if self.parent_failure().is_some() {
+            return self.may_still_change(0);
+        }
+        (0..self.legs.len()).all(|leg| self.settled(leg))
+            && (0..self.legs.len()).any(|leg| self.may_still_change(leg))
+    }
+
+    /// The final response once nothing more is needed from the streams.
+    fn decided(&self) -> Option<OrderResponse> {
+        if self.settling() {
+            return None;
+        }
+        if let Some(response) = self.parent_failure() {
+            return Some(with_provider_notes(response, &self.parent_notes));
+        }
+        (0..self.legs.len())
+            .all(|leg| self.settled(leg))
+            .then(|| self.finish())
+    }
+
+    /// The parent's response when IBKR ended it without accepting it.
+    fn parent_failure(&self) -> Option<OrderResponse> {
+        self.parent_response().filter(|response| !response.ok)
     }
 
     /// Apply one event from stream `leg` (0 is the parent).
     ///
-    /// Returns the final response as soon as it is known: at once when the
-    /// parent is rejected or its outcome becomes unknowable, otherwise when the
-    /// parent and every child have a definitive state.
+    /// Each leg's lifecycle advances only through [`LegState::after`], so a
+    /// stale working report never revives a leg IBKR ended and a fill is
+    /// never downgraded. Returns the final response as soon as it is known:
+    /// at once when the parent is rejected or its outcome becomes
+    /// unknowable, otherwise when the parent and every child are settled. A
+    /// bracket that is [`Self::settling`] is never answered here; the caller
+    /// answers it with [`Self::finish`] after its grace window or once the
+    /// streams end.
     fn apply(&mut self, leg: usize, event: BracketEvent) -> Option<OrderResponse> {
-        if leg == 0 {
-            match event {
-                BracketEvent::Data(event) => {
-                    if self.cancelled[0] && reports_working_status(self.parent_order_id, &event) {
-                        return None;
-                    }
-                    let outcome = order_event_outcome(
-                        self.parent_order_id,
-                        &self.account,
-                        &self.customer_order_id,
-                        *event,
-                    )?;
-                    if !outcome.ok {
-                        return Some(with_provider_notes(outcome, &self.parent_notes));
-                    }
-                    self.parent = Some(outcome);
-                }
-                BracketEvent::Rejected(message) => {
-                    return Some(definitive_order_response(
-                        &self.account,
-                        &self.customer_order_id,
-                        self.parent_order_id,
-                        false,
-                        "rejected",
-                        &format!("IBKR rejected the order: {message}"),
-                    ));
-                }
-                BracketEvent::Note(note) => self.parent_notes.push(note),
-                BracketEvent::FollowUp(note) => {
-                    if note.is_cancellation() {
-                        // An earlier working state no longer holds.
-                        self.cancelled[0] = true;
-                        self.parent = None;
-                    }
-                    self.parent_notes.push(note);
-                    self.follow_up[0] = true;
-                    self.ended[0] = true;
-                }
-                BracketEvent::Unexpected(message) if self.parent.is_none() => {
-                    return Some(indeterminate_response(
-                        self.account.clone(),
-                        Some(self.customer_order_id.clone()),
-                        &format!("IBKR returned a post-submission warning: {message}"),
-                    ));
-                }
-                BracketEvent::StreamFailed(message) if self.parent.is_none() => {
-                    return Some(indeterminate_response(
-                        self.account.clone(),
-                        Some(self.customer_order_id.clone()),
-                        &format!("the order event stream failed: {message}"),
-                    ));
-                }
-                BracketEvent::StreamFailed(_) => self.ended[0] = true,
-                BracketEvent::Unexpected(_) => {}
+        if leg >= self.legs.len() {
+            return None;
+        }
+        let undecided_parent = leg == 0 && self.legs[0].state.order_outcome().is_none();
+        match event {
+            BracketEvent::Data(event) => {
+                self.fold(leg, &event);
             }
-        } else if let Some((child, state, detail)) = self.children.get_mut(leg - 1) {
-            match event {
-                BracketEvent::Data(event) => {
-                    if self.cancelled[leg] && reports_working_status(child.order_id, &event) {
-                        return None;
-                    }
-                    if let Some(next) = child_event_state(child.order_id, *event) {
-                        *state = Some(next);
-                    }
+            BracketEvent::Rejected(message) => {
+                let state = self.advance(leg, LegEvent::Rejected);
+                self.legs[leg].ended = true;
+                if leg == 0 {
+                    self.parent_rejection = Some(message);
+                } else if state.fails_child() {
+                    self.legs[leg].detail = Some(message);
                 }
-                BracketEvent::Rejected(message) => {
-                    *state = Some(ChildState::Rejected);
-                    *detail = Some(message);
+            }
+            BracketEvent::Note(note) => self.note(leg, note),
+            BracketEvent::FollowUp(note) => {
+                self.legs[leg].ended = true;
+                self.note(leg, note);
+            }
+            BracketEvent::Unexpected(message) if undecided_parent => {
+                return Some(indeterminate_response(
+                    self.account.clone(),
+                    Some(self.customer_order_id.clone()),
+                    &format!("IBKR returned a post-submission warning: {message}"),
+                ));
+            }
+            BracketEvent::StreamFailed(message) if undecided_parent => {
+                return Some(indeterminate_response(
+                    self.account.clone(),
+                    Some(self.customer_order_id.clone()),
+                    &format!("the order event stream failed: {message}"),
+                ));
+            }
+            BracketEvent::Unexpected(message) => {
+                let leg_state = &mut self.legs[leg];
+                if leg > 0 && !leg_state.state.fails_child() {
+                    leg_state.detail = Some(message);
                 }
-                // Informational messages never explain a child's rejection.
-                BracketEvent::Note(_) => {}
-                BracketEvent::FollowUp(note) => {
-                    if note.is_cancellation() {
-                        self.cancelled[leg] = true;
-                        *state = None;
-                    }
-                    self.follow_up[leg] = true;
-                    self.ended[leg] = true;
-                }
-                BracketEvent::Unexpected(message) => {
-                    if *state != Some(ChildState::Rejected) {
-                        *detail = Some(message);
-                    }
-                }
-                BracketEvent::StreamFailed(message) => {
-                    self.ended[leg] = true;
-                    if *state != Some(ChildState::Rejected) {
-                        *detail = Some(message);
-                    }
+            }
+            BracketEvent::StreamFailed(message) => {
+                let leg_state = &mut self.legs[leg];
+                leg_state.ended = true;
+                if leg > 0 && !leg_state.state.fails_child() {
+                    leg_state.detail = Some(message);
                 }
             }
         }
-        (self.parent.is_some() && self.children.iter().all(|(_, state, _)| state.is_some()))
-            .then(|| self.finish())
+        self.decided()
+    }
+
+    /// Keep a documented IBKR message for leg `leg` and read the leg back if
+    /// no status settles it; a cancellation (202) means the leg is ending.
+    fn note(&mut self, leg: usize, note: ProviderNote) {
+        if note.is_cancellation() {
+            self.advance(leg, LegEvent::Ending { executed: false });
+        }
+        self.legs[leg].read_back = true;
+        if leg == 0 {
+            self.parent_notes.push(note);
+        }
     }
 
     /// Legs (0 is the parent) without a definitive state.
     fn undecided_legs(&self) -> impl Iterator<Item = usize> + '_ {
-        let parent = self.parent.is_none().then_some(0);
-        let children = self
-            .children
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, state, _))| state.is_none())
-            .map(|(index, _)| index + 1);
-        parent.into_iter().chain(children)
+        (0..self.legs.len()).filter(|leg| !self.settled(*leg))
     }
 
-    /// Whether some undecided leg must be read back from IBKR.
+    /// Whether leg `leg` is read back from IBKR while undecided: IBKR
+    /// attached an informational message, is ending it without its final
+    /// quantities, or a read-back still listed it working after it ended.
+    fn reads_back(&self, leg: usize) -> bool {
+        let leg = &self.legs[leg];
+        leg.read_back || leg.awaiting_final || leg.state.is_ending()
+    }
+
+    /// Whether some undecided leg must be read back from IBKR. Nothing is
+    /// read back once the parent failed: its answer carries no protection.
     fn needs_follow_up(&self) -> bool {
-        self.undecided_legs().any(|leg| self.follow_up[leg])
+        self.parent_failure().is_none() && self.undecided_legs().any(|leg| self.reads_back(leg))
     }
 
-    /// Whether every undecided leg's stream has ended, so waiting on the
-    /// remaining (settled) streams cannot change the outcome.
+    /// Legs (0 is the parent) whose streams can still change the answer:
+    /// the undecided ones, and while the bracket is [`Self::settling`] the
+    /// decided ones a queued message can still change. A decided leg does
+    /// not hold the streams open while another leg is waiting to be read
+    /// back.
+    fn open_legs(&self) -> impl Iterator<Item = usize> + '_ {
+        let parent_failed = self.parent_failure().is_some();
+        let settling = self.settling();
+        (0..self.legs.len()).filter(move |leg| {
+            (*leg == 0 || !parent_failed)
+                && (!self.settled(*leg) || (settling && self.may_still_change(*leg)))
+        })
+    }
+
+    /// Whether every stream that can still change the answer has ended, so
+    /// waiting on the remaining streams cannot change it.
     fn streams_exhausted(&self) -> bool {
-        let mut undecided = self.undecided_legs().peekable();
-        undecided.peek().is_some() && undecided.all(|leg| self.ended[leg])
+        let mut open = self.open_legs().peekable();
+        open.peek().is_some() && open.all(|leg| self.legs[leg].ended)
     }
 
-    /// Settle follow-up legs from IBKR's open and completed orders.
+    /// Fold IBKR's open and completed orders into every leg.
     ///
-    /// After a cancellation (202) only a final state settles a leg. Returns
-    /// the final response once no follow-up leg is undecided, or at once when
-    /// the parent turns out rejected.
+    /// A snapshot is one more event for [`LegState::after`], folded into
+    /// every leg it lists, decided or not: a leg the stream left working can
+    /// show up cancelled, inactive or filled, and that report is kept like
+    /// any other (a child that fails takes IBKR's completed reason as its
+    /// detail). A decided leg holds the follow-up only if the snapshot moves
+    /// it back to undecided, for example a pending cancellation. A leg IBKR
+    /// is ending, or reported ended after a fill (live or in an earlier
+    /// read-back), only settles on a final snapshot entry (see
+    /// [`LegState::awaits_final_entry`]): a working entry can predate the
+    /// end and say nothing about how the order ended. Its fill still counts
+    /// at once, so an execution is kept even when the final entry reports no
+    /// quantity.
+    ///
+    /// # Returns
+    ///
+    /// The final response once no follow-up leg is undecided, or at once
+    /// when the parent turns out not accepted.
     fn apply_provider_orders(&mut self, orders: &ProviderOrders) -> Option<OrderResponse> {
-        if self.parent.is_none()
-            && self.follow_up[0]
-            && let Some(found) = orders.find(&self.account, &self.customer_order_id)
-            && (!self.cancelled[0] || is_terminal(found.order_state.status))
-        {
-            match order_event_outcome(
-                self.parent_order_id,
-                &self.account,
-                &self.customer_order_id,
-                snapshot_status_event(self.parent_order_id, found),
-            ) {
-                Some(outcome) if !outcome.ok => {
-                    self.parent_notes.extend(completed_reason(found));
-                    return Some(with_provider_notes(outcome, &self.parent_notes));
-                }
-                Some(outcome) => self.parent = Some(outcome),
-                None => {}
-            }
-        }
-        for leg in 1..=self.children.len() {
-            let (child, state, detail) = &mut self.children[leg - 1];
-            if state.is_some() || !self.follow_up[leg] {
-                continue;
-            }
-            let Some(found) = orders.find(&self.account, &child.customer_order_id) else {
+        for leg in 0..self.legs.len() {
+            let order_id = self.order_id(leg);
+            let Some(found) = orders.find(&self.account, self.reference(leg)) else {
                 continue;
             };
-            if self.cancelled[leg] && !is_terminal(found.order_state.status) {
+            let ending = self.legs[leg].state.awaits_final_entry() || self.legs[leg].awaiting_final;
+            if ending && !found.order_state.status.is_terminal() {
+                self.legs[leg].awaiting_final = true;
+                if found.order.filled_quantity > 0.0 {
+                    self.advance(leg, LegEvent::Executed);
+                }
                 continue;
             }
-            if let Some(next) =
-                child_event_state(child.order_id, snapshot_status_event(child.order_id, found))
-            {
-                *state = Some(next);
-                if next == ChildState::Rejected {
-                    *detail = completed_reason(found).map(|reason| reason.text);
+            let Some(state) = self.fold(leg, &snapshot_status_event(order_id, &found)) else {
+                continue;
+            };
+            self.legs[leg].awaiting_final = false;
+            if leg == 0 {
+                if let Some(response) = self.parent_failure() {
+                    self.parent_notes.extend(completed_reason(&found));
+                    return Some(with_provider_notes(response, &self.parent_notes));
                 }
+            } else if state.fails_child() && self.legs[leg].detail.is_none() {
+                self.legs[leg].detail = completed_reason(&found).map(|reason| reason.text);
             }
         }
         (!self.needs_follow_up()).then(|| self.finish())
@@ -5130,14 +6322,23 @@ impl BracketTracker {
     /// Build the response from everything seen so far.
     ///
     /// An undecided parent makes the whole bracket indeterminate. An undecided
-    /// child makes only its protection `unknown`.
+    /// child makes only its protection `unknown`. A leg the last read-back
+    /// still listed working after IBKR reported it ending may still be
+    /// working at IBKR, so the answer says so instead of calling it stopped;
+    /// for the parent that also means it can still fill, so its working
+    /// children are `pending`, not `attached`.
     fn finish(&self) -> OrderResponse {
-        let Some(parent) = &self.parent else {
-            let detail = if self.follow_up[0] {
+        let Some(mut parent) = self.parent_response() else {
+            let detail = if self.legs[0].awaiting_final {
+                STILL_LISTED_WORKING.to_string()
+            } else if !self.parent_notes.is_empty() {
                 format!(
                     "IBKR sent {} but did not confirm the parent order state",
                     describe_notes(&self.parent_notes)
                 )
+            } else if self.legs[0].state.is_ending() {
+                "IBKR reported the parent order ending but did not confirm its final state"
+                    .to_string()
             } else {
                 "the bracket acknowledgement timed out before IBKR confirmed the parent order"
                     .to_string()
@@ -5148,20 +6349,29 @@ impl BracketTracker {
                 &detail,
             );
         };
-        let filled = parent.status == "filled";
-        let legs = self
-            .children
-            .iter()
-            .map(|(child, state, _)| ProtectionLegOutcome {
+        if !parent.ok {
+            return with_provider_notes(parent, &self.parent_notes);
+        }
+        if self.legs[0].awaiting_final {
+            parent.message = format!("{EXECUTED_STILL_LISTED_WORKING} ({})", self.parent_order_id);
+        }
+        let parent_state = if self.legs[0].awaiting_final {
+            LegState::Executing
+        } else {
+            self.legs[0].state
+        };
+        let children = self.children.iter().zip(&self.legs[1..]);
+        let legs = children
+            .clone()
+            .map(|(child, leg)| ProtectionLegOutcome {
                 kind: child.kind,
                 customer_order_id: child.customer_order_id.clone(),
                 order_id: Some(child.order_id.to_string()),
                 price: child.price,
-                status: match state {
-                    Some(ChildState::Working) if filled => ProtectionStatus::Attached,
-                    Some(ChildState::Working) => ProtectionStatus::Pending,
-                    Some(ChildState::Rejected) => ProtectionStatus::Rejected,
-                    None => ProtectionStatus::Unknown,
+                status: if leg.awaiting_final {
+                    ProtectionStatus::Unknown
+                } else {
+                    leg.state.protection(parent_state)
                 },
             })
             .collect::<Vec<_>>();
@@ -5173,18 +6383,18 @@ impl BracketTracker {
         .into_iter()
         .find(|status| legs.iter().any(|leg| leg.status == *status))
         .unwrap_or(ProtectionStatus::Attached);
-        let describe = |filter: &dyn Fn(ProtectionStatus) -> bool| {
-            self.children
-                .iter()
+        let describe = |filter: &dyn Fn(ProtectionStatus, LegState) -> bool| {
+            children
+                .clone()
                 .zip(&legs)
-                .filter(|(_, leg)| filter(leg.status))
-                .map(|((child, _, detail), leg)| {
-                    let name = match leg.kind {
+                .filter(|((_, leg), outcome)| filter(outcome.status, leg.state))
+                .map(|((child, leg), outcome)| {
+                    let name = match outcome.kind {
                         ProtectionLegKind::TakeProfit => "take profit",
                         ProtectionLegKind::StopLoss => "stop loss",
                     };
-                    match detail {
-                        Some(detail) if leg.status == ProtectionStatus::Rejected => {
+                    match &leg.detail {
+                        Some(detail) if outcome.status == ProtectionStatus::Rejected => {
                             format!("the {name} at {} ({detail})", child.price)
                         }
                         _ => format!("the {name} at {}", child.price),
@@ -5193,20 +6403,30 @@ impl BracketTracker {
                 .collect::<Vec<_>>()
                 .join(" and ")
         };
+        let exited = self.legs[1..]
+            .iter()
+            .any(|leg| leg.state == LegState::Filled);
         let message = match status {
+            _ if exited => format!(
+                "IBKR executed {} while the order was submitted, so it no longer protects the position. Check IBKR positions and open orders",
+                describe(&|_, state| state == LegState::Filled)
+            ),
             ProtectionStatus::Rejected => format!(
                 "IBKR accepted the order but rejected {}. The position may be unprotected; check IBKR open orders",
-                describe(&|status| status == ProtectionStatus::Rejected)
+                describe(&|status, _| status == ProtectionStatus::Rejected)
             ),
             ProtectionStatus::Unknown => format!(
                 "IBKR accepted the order but did not confirm {}. The position may be unprotected; check IBKR open orders",
-                describe(&|status| status == ProtectionStatus::Unknown)
+                describe(&|status, _| status == ProtectionStatus::Unknown)
             ),
             ProtectionStatus::Pending => {
-                format!("IBKR holds {} until the order fills", describe(&|_| true))
+                format!(
+                    "IBKR holds {} until the order fills",
+                    describe(&|_, _| true)
+                )
             }
             ProtectionStatus::Attached => {
-                format!("IBKR is working {}", describe(&|_| true))
+                format!("IBKR is working {}", describe(&|_, _| true))
             }
         };
         OrderResponse {
@@ -5218,7 +6438,7 @@ impl BracketTracker {
             version: parent.version,
             provider: parent.provider,
             ok: parent.ok,
-            status: parent.status.clone(),
+            status: parent.status,
             message: order_messages::annotated_message(
                 &parent.message,
                 parent.ok,
@@ -5232,123 +6452,56 @@ impl BracketTracker {
     }
 }
 
-/// Map one provider event for a bracket child to its definitive state.
+/// The response for a plain order or bracket parent in `state`, once IBKR
+/// has decided it.
 ///
-/// A held child reports `PreSubmitted` until its parent fills, and IBKR keeps
-/// stop children `PreSubmitted` until they trigger, so both working statuses
-/// count as accepted. `PendingSubmit` is not yet an acceptance: IBKR can still
-/// move the child to `Inactive` or reject it, so it stays undecided (and is
-/// reported `unknown` if nothing better arrives before the deadline).
-/// Cancellation, inactivity, or rejection mean the child is not protecting
-/// the position.
-fn child_event_state(order_id: i32, event: PlaceOrder) -> Option<ChildState> {
-    let status = match event {
-        PlaceOrder::OrderStatus(status) if status.order_id == order_id => status.status,
-        PlaceOrder::OpenOrder(order) if order.order_id == order_id => order.order_state.status,
-        PlaceOrder::ExecutionData(execution) if execution.execution.order_id == order_id => {
-            return Some(ChildState::Working);
-        }
-        _ => return None,
-    };
-    match status {
-        OrderStatusKind::PreSubmitted | OrderStatusKind::Submitted | OrderStatusKind::Filled => {
-            Some(ChildState::Working)
-        }
-        OrderStatusKind::Cancelled | OrderStatusKind::ApiCancelled | OrderStatusKind::Inactive => {
-            Some(ChildState::Rejected)
-        }
-        OrderStatusKind::PendingSubmit
-        | OrderStatusKind::ApiPending
-        | OrderStatusKind::PendingCancel => None,
+/// `rejection` is IBKR's rejection message, used when the state is a
+/// rejection.
+fn order_state_response(
+    account: &str,
+    customer_order_id: &str,
+    order_id: i32,
+    state: LegState,
+    rejection: Option<&str>,
+) -> Option<OrderResponse> {
+    if state == LegState::Rejected
+        && let Some(rejection) = rejection
+    {
+        return Some(definitive_order_response(
+            account,
+            customer_order_id,
+            order_id,
+            false,
+            OrderOutcomeStatus::Rejected,
+            &format!("IBKR rejected the order: {rejection}"),
+        ));
     }
+    let (ok, status, message) = state.order_outcome()?;
+    Some(match status {
+        OrderOutcomeStatus::Indeterminate => indeterminate_response(
+            account.to_string(),
+            Some(customer_order_id.to_string()),
+            &format!("{message} ({order_id})"),
+        ),
+        _ => definitive_order_response(account, customer_order_id, order_id, ok, status, message),
+    })
 }
 
+#[cfg(feature = "sim")]
 fn order_event_outcome(
     order_id: i32,
     account: &str,
     customer_order_id: &str,
     event: PlaceOrder,
 ) -> Option<OrderResponse> {
-    match event {
-        PlaceOrder::OrderStatus(status) if status.order_id == order_id => {
-            let (ok, normalized, message) = match status.status {
-                OrderStatusKind::Filled if status.filled > 0.0 && status.remaining <= 0.0 => {
-                    (true, "filled", "IBKR order filled")
-                }
-                OrderStatusKind::Filled => (
-                    true,
-                    "accepted",
-                    "IBKR accepted an execution without confirming the full fill",
-                ),
-                OrderStatusKind::Submitted | OrderStatusKind::PreSubmitted => {
-                    (true, "resting", "IBKR order is working")
-                }
-                OrderStatusKind::PendingSubmit => (true, "accepted", "IBKR order accepted"),
-                OrderStatusKind::Cancelled
-                | OrderStatusKind::ApiCancelled
-                | OrderStatusKind::Inactive
-                    if status.filled > 0.0 =>
-                {
-                    (
-                        true,
-                        "accepted",
-                        "IBKR reported a partial execution before cancellation",
-                    )
-                }
-                OrderStatusKind::Cancelled
-                | OrderStatusKind::ApiCancelled
-                | OrderStatusKind::Inactive => {
-                    (false, "rejected", "IBKR order rejected or cancelled")
-                }
-                OrderStatusKind::ApiPending | OrderStatusKind::PendingCancel => return None,
-            };
-            Some(definitive_order_response(
-                account,
-                customer_order_id,
-                order_id,
-                ok,
-                normalized,
-                message,
-            ))
-        }
-        PlaceOrder::OpenOrder(order) if order.order_id == order_id => {
-            let status = order.order_state.status;
-            match status {
-                OrderStatusKind::Submitted | OrderStatusKind::PreSubmitted => {
-                    Some(definitive_order_response(
-                        account,
-                        customer_order_id,
-                        order_id,
-                        true,
-                        "resting",
-                        "IBKR order is working",
-                    ))
-                }
-                OrderStatusKind::Cancelled
-                | OrderStatusKind::ApiCancelled
-                | OrderStatusKind::Inactive => Some(definitive_order_response(
-                    account,
-                    customer_order_id,
-                    order_id,
-                    false,
-                    "rejected",
-                    "IBKR order rejected or cancelled",
-                )),
-                _ => None,
-            }
-        }
-        PlaceOrder::ExecutionData(execution) if execution.execution.order_id == order_id => {
-            Some(definitive_order_response(
-                account,
-                customer_order_id,
-                order_id,
-                true,
-                "accepted",
-                "IBKR reported an execution without confirming the full fill",
-            ))
-        }
-        _ => None,
-    }
+    let fact = LegEvent::from_provider(order_id, 0.0, &event)?;
+    order_state_response(
+        account,
+        customer_order_id,
+        order_id,
+        LegState::default().after(fact),
+        None,
+    )
 }
 
 fn definitive_order_response(
@@ -5356,14 +6509,14 @@ fn definitive_order_response(
     customer_order_id: &str,
     order_id: i32,
     ok: bool,
-    status: &str,
+    status: OrderOutcomeStatus,
     message: &str,
 ) -> OrderResponse {
     OrderResponse {
         version: PROTOCOL_VERSION,
         provider: "ibkr",
         ok,
-        status: status.to_string(),
+        status,
         message: format!("{message} ({order_id})"),
         account_ref: Some(account.to_string()),
         order_id: Some(order_id.to_string()),
@@ -5385,7 +6538,7 @@ fn indeterminate_response(
         version: PROTOCOL_VERSION,
         provider: "ibkr",
         ok: false,
-        status: "indeterminate".to_string(),
+        status: OrderOutcomeStatus::Indeterminate,
         message: format!(
             "IBKR order outcome is unknown: {detail}. Verify provider state before submitting again"
         ),
@@ -5426,10 +6579,91 @@ fn contract_lookup_error(label: &str, error: ibapi::Error) -> GatewayError {
 
 /// Whether a stock quote stream should resubscribe after `error`.
 ///
-/// Invalid requests and contracts IBKR cannot resolve are permanent. Every
-/// other failure, including provider rejections such as a competing live
-/// session or a missing Gateway configuration, can clear on its own, so the
-/// stream retries with bounded backoff.
+/// Invalid requests are permanent, and so is a contract IBKR cannot resolve
+/// for a bare ticker. A request with a conid names a contract IBKR itself
+/// reported (a held position), so a failed lookup of it is IBKR's contract
+/// service being unavailable, as right after a Gateway restart or during
+/// IBKR's maintenance window: ending the stream there left the position
+/// without a price until something resubscribed. Every other failure,
+/// including provider rejections such as a competing live session or a
+/// missing Gateway configuration, can clear on its own too, so the stream
+/// retries with bounded backoff.
+///
+/// # Arguments
+///
+/// * `error` - Failure that ended the subscription or its setup.
+/// * `known_conid` - Whether the request named a conid.
+///
+/// # Returns
+///
+/// False for input errors, and for contract errors without a conid.
+pub fn should_retry_stock_quote(error: &GatewayError, known_conid: bool) -> bool {
+    match error {
+        GatewayError::Input(_) => false,
+        GatewayError::Contract(_) => known_conid,
+        _ => true,
+    }
+}
+
+/// Whether a candle stream should request its series again after `error`.
+///
+/// IBKR ends a keep-up-to-date request on any request error, such as a
+/// pacing violation (162) or a failed live-update request (10182), while the
+/// Gateway socket stays connected, so nothing else would restart it and the
+/// chart stops getting new candles. The policy is the stock quote's
+/// ([`should_retry_stock_quote`]): only an invalid request, or a contract
+/// IBKR cannot resolve for a bare ticker, needs the user. A conid names a
+/// contract IBKR reported, so its failed lookup (right after a Gateway
+/// restart) retries; everything else, a configuration error included,
+/// retries with the caller's bounded backoff.
+///
+/// # Arguments
+///
+/// * `error` - Failure that ended the stream or its setup.
+/// * `known_conid` - Whether the request named a conid.
+///
+/// # Returns
+///
+/// False for input errors, and for contract errors without a conid.
+pub fn should_retry_candle_stream(error: &GatewayError, known_conid: bool) -> bool {
+    should_retry_stock_quote(error, known_conid)
+}
+
+/// Shortest wait before a candle stream is requested again after IBKR
+/// rejected it. IBKR refuses an identical historical request within 15
+/// seconds and paces history at about 60 requests per ten minutes per
+/// connection, which every chart's history reads share.
+pub const CANDLE_STREAM_REJECTED_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// The wait before a candle stream is requested again after `error`.
+///
+/// # Arguments
+///
+/// * `error` - Failure that ended the stream or its setup.
+/// * `backoff` - The caller's current exponential backoff.
+///
+/// # Returns
+///
+/// `backoff`, raised to [`CANDLE_STREAM_REJECTED_RETRY_DELAY`] after a
+/// provider or contract rejection, so a series IBKR keeps refusing cannot
+/// use up the account's history pacing.
+pub fn candle_stream_retry_delay(error: &GatewayError, backoff: Duration) -> Duration {
+    if matches!(error, GatewayError::Provider(_) | GatewayError::Contract(_)) {
+        backoff.max(CANDLE_STREAM_REJECTED_RETRY_DELAY)
+    } else {
+        backoff
+    }
+}
+
+/// Whether an account balance stream should resubscribe after `error`.
+///
+/// Only setup failures (an account IBKR does not return, an invalid Gateway
+/// configuration) need the user. A provider rejection of the summary request,
+/// such as error 322 while both account-summary slots are taken or a
+/// rejection during IBKR's server maintenance, clears on its own, as does a
+/// malformed net liquidation that the next snapshot corrects. The Gateway
+/// socket stays connected throughout, so nothing else would restart the
+/// stream. Those failures retry with bounded backoff.
 ///
 /// # Arguments
 ///
@@ -5437,9 +6671,12 @@ fn contract_lookup_error(label: &str, error: ibapi::Error) -> GatewayError {
 ///
 /// # Returns
 ///
-/// False only for input and contract errors.
-pub fn should_retry_stock_quote(error: &GatewayError) -> bool {
-    !matches!(error, GatewayError::Input(_) | GatewayError::Contract(_))
+/// False only for input and configuration errors.
+pub fn should_retry_account_balance(error: &GatewayError) -> bool {
+    !matches!(
+        error,
+        GatewayError::Input(_) | GatewayError::Configuration(_)
+    )
 }
 
 /// Identifies IBKR's overloaded historical-data error that means success with no bars.
@@ -5481,4181 +6718,3 @@ impl Display for GatewayError {
 }
 
 impl std::error::Error for GatewayError {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn summary_row(account: &str, tag: &str, value: &str, currency: &str) -> AccountSummary {
-        AccountSummary {
-            account: account.to_string(),
-            tag: tag.to_string(),
-            value: value.to_string(),
-            currency: currency.to_string(),
-        }
-    }
-
-    fn apply_rows(state: &mut AccountSummaryState, rows: &[AccountSummary]) {
-        for row in rows {
-            state.apply(row, "DU123456").expect("valid summary row");
-        }
-    }
-
-    fn assert_close(actual: Option<f64>, expected: f64) {
-        let actual = actual.expect("value is present");
-        assert!(
-            (actual - expected).abs() < 1e-9,
-            "expected {expected}, got {actual}"
-        );
-    }
-
-    #[test]
-    fn summarizes_a_usd_account_and_ignores_other_accounts() {
-        let mut state = AccountSummaryState::default();
-        apply_rows(
-            &mut state,
-            &[
-                summary_row("DU123456", "NetLiquidation", "26.73", "USD"),
-                summary_row("DU123456", "TotalCashValue", "-4.10", "USD"),
-                summary_row("DU123456", "AvailableFunds", "20.00", "USD"),
-                summary_row("DU123456", "GrossPositionValue", "30.83", "USD"),
-                summary_row("DU123456", "ExchangeRate", "1.00", "USD"),
-                summary_row("DU654321", "NetLiquidation", "999.00", "USD"),
-                summary_row("DU123456", "BuyingPower", "80.00", "USD"),
-            ],
-        );
-
-        let balance = state.balance("DU123456").expect("USD account is available");
-        assert_eq!(balance.account_ref, "DU123456");
-        assert_eq!(balance.balance_usd, 26.73);
-        assert_eq!(
-            balance.summary,
-            AccountValueSummary {
-                net_liquidation_usd: Some(26.73),
-                total_cash_usd: Some(-4.10),
-                available_funds_usd: Some(20.0),
-                gross_position_value_usd: Some(30.83),
-                native_currency: Some("USD".to_string()),
-                native_net_liquidation: Some(26.73),
-                fx_rate_to_usd: Some(1.0),
-            }
-        );
-    }
-
-    #[test]
-    fn converts_a_non_usd_base_currency_with_the_usd_ledger_rate() {
-        let mut state = AccountSummaryState::default();
-        apply_rows(
-            &mut state,
-            &[
-                summary_row("DU123456", "NetLiquidation", "1000", "GBP"),
-                summary_row("DU123456", "TotalCashValue", "200", "GBP"),
-                summary_row("DU123456", "AvailableFunds", "150", "GBP"),
-                summary_row("DU123456", "GrossPositionValue", "800", "GBP"),
-                // Read as 0.8 GBP per dollar (see `usd_per_base_unit`), so
-                // one GBP is 1.25 USD.
-                summary_row("DU123456", "ExchangeRate", "0.8", "USD"),
-                // Other ledgers' rates price other currencies and are ignored.
-                summary_row("DU123456", "ExchangeRate", "0.86", "EUR"),
-                summary_row("DU123456", "CashBalance", "50", "USD"),
-            ],
-        );
-
-        let balance = state.balance("DU123456").expect("rate converts GBP");
-        let summary = balance.summary;
-        assert_close(Some(balance.balance_usd), 1250.0);
-        assert_close(summary.net_liquidation_usd, 1250.0);
-        assert_close(summary.total_cash_usd, 250.0);
-        assert_close(summary.available_funds_usd, 187.5);
-        assert_close(summary.gross_position_value_usd, 1000.0);
-        assert_close(summary.fx_rate_to_usd, 1.25);
-        assert_eq!(summary.native_currency.as_deref(), Some("GBP"));
-        assert_eq!(summary.native_net_liquidation, Some(1000.0));
-    }
-
-    #[test]
-    fn reads_the_usd_rate_with_or_without_the_ledger_tag_prefix() {
-        // TWS/IB Gateway 10.47+ can send per-currency ledger rows as
-        // `$LEDGER-ExchangeRate`; the unprefixed name is the older default.
-        for rate_tag in ["ExchangeRate", "$LEDGER-ExchangeRate"] {
-            let mut state = AccountSummaryState::default();
-            apply_rows(
-                &mut state,
-                &[
-                    summary_row("DU123456", "NetLiquidation", "1000", "GBP"),
-                    summary_row("DU123456", "TotalCashValue", "200", "GBP"),
-                    summary_row("DU123456", rate_tag, "0.8", "USD"),
-                    // A prefixed rate for another ledger still prices another
-                    // currency and is ignored.
-                    summary_row("DU123456", "$LEDGER-ExchangeRate", "0.86", "EUR"),
-                ],
-            );
-            let balance = state.balance("DU123456").expect("rate converts GBP");
-            assert_close(Some(balance.balance_usd), 1250.0);
-            assert_close(balance.summary.total_cash_usd, 250.0);
-            assert_close(balance.summary.fx_rate_to_usd, 1.25);
-        }
-    }
-
-    #[test]
-    fn prefixed_ledger_rows_never_stand_in_for_account_level_values() {
-        let mut state = AccountSummaryState::default();
-        apply_rows(
-            &mut state,
-            &[
-                summary_row("DU123456", "NetLiquidation", "1000", "USD"),
-                // Per-currency ledger values with the 10.47+ prefix are not the
-                // account-level tags, even where the names would match.
-                summary_row("DU123456", "$LEDGER-NetLiquidation", "5", "USD"),
-                summary_row("DU123456", "$LEDGER-TotalCashValue", "5", "USD"),
-                summary_row("DU123456", "$LEDGER-CashBalance", "5", "USD"),
-                summary_row("DU123456", "$LEDGER-NetLiquidationByCurrency", "5", "USD"),
-            ],
-        );
-        let summary = state.summary();
-        assert_close(summary.net_liquidation_usd, 1000.0);
-        assert_eq!(summary.total_cash_usd, None);
-        assert_eq!(ledger_tag_name("$LEDGER-ExchangeRate"), "ExchangeRate");
-        assert_eq!(ledger_tag_name("ExchangeRate"), "ExchangeRate");
-        assert_eq!(ledger_tag_name("NetLiquidation"), "NetLiquidation");
-    }
-
-    #[test]
-    fn refuses_to_relabel_a_non_usd_balance_without_a_rate() {
-        let mut state = AccountSummaryState::default();
-        apply_rows(
-            &mut state,
-            &[
-                summary_row("DU123456", "NetLiquidation", "1000", "EUR"),
-                summary_row("DU123456", "AvailableFunds", "150", "EUR"),
-            ],
-        );
-        let summary = state.summary();
-        assert_eq!(summary.net_liquidation_usd, None);
-        assert_eq!(summary.available_funds_usd, None);
-        assert_eq!(summary.fx_rate_to_usd, None);
-        assert_eq!(summary.native_net_liquidation, Some(1000.0));
-        assert!(matches!(
-            state.balance("DU123456"),
-            Err(GatewayError::Unavailable(message))
-                if message == "IBKR reported net liquidation in EUR without a USD exchange rate"
-        ));
-
-        // A zero rate is not a usable price either.
-        apply_rows(
-            &mut state,
-            &[summary_row("DU123456", "ExchangeRate", "0", "USD")],
-        );
-        assert!(state.balance("DU123456").is_err());
-
-        let empty = AccountSummaryState::default();
-        assert!(matches!(
-            empty.balance("DU123456"),
-            Err(GatewayError::Unavailable(message))
-                if message == "IBKR did not report net liquidation for the account"
-        ));
-    }
-
-    #[test]
-    fn converts_pence_quoted_sterling_as_hundredths_of_a_pound() {
-        let mut state = AccountSummaryState::default();
-        apply_rows(
-            &mut state,
-            &[
-                summary_row("DU123456", "NetLiquidation", "1000", "GBP"),
-                summary_row("DU123456", "GrossPositionValue", "40000", "GBp"),
-                summary_row("DU123456", "AvailableFunds", "10000", "GBX"),
-                summary_row("DU123456", "ExchangeRate", "0.8", "USD"),
-            ],
-        );
-        let summary = state.summary();
-        assert_close(summary.net_liquidation_usd, 1250.0);
-        assert_close(summary.gross_position_value_usd, 500.0);
-        assert_close(summary.available_funds_usd, 125.0);
-        assert_close(state.usd_per_unit("GBp"), 0.0125);
-        // Pence of a currency other than the base still has no rate.
-        assert_eq!(state.usd_per_unit("EUR"), None);
-    }
-
-    #[test]
-    fn resolves_currency_labels_to_major_units() {
-        assert_eq!(currency_major_unit("USD"), Some(("USD".to_string(), 1.0)));
-        assert_eq!(currency_major_unit(" gbp "), Some(("GBP".to_string(), 1.0)));
-        assert_eq!(currency_major_unit("GBp"), Some(("GBP".to_string(), 100.0)));
-        assert_eq!(currency_major_unit("GBX"), Some(("GBP".to_string(), 100.0)));
-        assert_eq!(currency_major_unit("gbx"), Some(("GBP".to_string(), 100.0)));
-        assert_eq!(currency_major_unit("BASE"), None);
-        assert_eq!(currency_major_unit(""), None);
-        assert_eq!(currency_major_unit("U$D"), None);
-    }
-
-    #[test]
-    fn rejects_malformed_net_liquidation_and_clears_blank_values() {
-        let mut state = AccountSummaryState::default();
-        assert!(matches!(
-            state.apply(
-                &summary_row("DU123456", "NetLiquidation", "not-a-number", "USD"),
-                "DU123456",
-            ),
-            Err(GatewayError::Contract(message))
-                if message == "IBKR returned an invalid NetLiquidation account value"
-        ));
-        assert!(matches!(
-            state.apply(
-                &summary_row("DU123456", "NetLiquidation", "inf", "USD"),
-                "DU123456",
-            ),
-            Err(GatewayError::Contract(message))
-                if message == "IBKR returned a non-finite NetLiquidation account value"
-        ));
-
-        assert!(
-            state
-                .apply(
-                    &summary_row("DU123456", "AvailableFunds", "10", "USD"),
-                    "DU123456"
-                )
-                .unwrap()
-        );
-        assert!(
-            !state
-                .apply(
-                    &summary_row("DU123456", "AvailableFunds", "10", "USD"),
-                    "DU123456"
-                )
-                .unwrap()
-        );
-        assert!(
-            state
-                .apply(
-                    &summary_row("DU123456", "AvailableFunds", " ", "USD"),
-                    "DU123456"
-                )
-                .unwrap()
-        );
-        assert_eq!(state.summary().available_funds_usd, None);
-    }
-
-    #[test]
-    fn keeps_net_liquidation_available_when_a_secondary_value_is_malformed() {
-        let mut state = AccountSummaryState::default();
-        apply_rows(
-            &mut state,
-            &[
-                summary_row("DU123456", "NetLiquidation", "1000", "USD"),
-                summary_row("DU123456", "TotalCashValue", "-250", "USD"),
-                summary_row("DU123456", "AvailableFunds", "not-a-number", "USD"),
-                summary_row("DU123456", "GrossPositionValue", "inf", "USD"),
-                summary_row("DU123456", "ExchangeRate", "garbage", "USD"),
-            ],
-        );
-
-        let balance = state
-            .balance("DU123456")
-            .expect("a bad secondary value keeps the balance available");
-        assert_eq!(balance.balance_usd, 1000.0);
-        assert_eq!(balance.summary.total_cash_usd, Some(-250.0));
-        assert_eq!(balance.summary.available_funds_usd, None);
-        assert_eq!(balance.summary.gross_position_value_usd, None);
-        assert_eq!(balance.summary.fx_rate_to_usd, Some(1.0));
-
-        // A malformed value replaces an earlier good one, so a stale number is
-        // never shown as current.
-        assert!(
-            state
-                .apply(
-                    &summary_row("DU123456", "TotalCashValue", "NaN-ish", "USD"),
-                    "DU123456"
-                )
-                .expect("secondary values never fail the stream")
-        );
-        assert_eq!(state.summary().total_cash_usd, None);
-    }
-
-    #[tokio::test]
-    async fn a_malformed_secondary_value_does_not_end_the_initial_snapshot() {
-        let mut state = AccountSummaryState::default();
-        let mut initial = summary_stream(vec![
-            AccountSummaryResult::Summary(summary_row("DU123456", "NetLiquidation", "500", "USD")),
-            AccountSummaryResult::Summary(summary_row("DU123456", "AvailableFunds", "n/a", "USD")),
-            AccountSummaryResult::End,
-        ]);
-        assert!(
-            apply_until_snapshot_end(&mut initial, &mut state, "DU123456")
-                .await
-                .expect("malformed available funds is not a contract error")
-        );
-        let balance = state.balance("DU123456").expect("net liquidation is valid");
-        assert_eq!(balance.balance_usd, 500.0);
-        assert_eq!(balance.summary.available_funds_usd, None);
-    }
-
-    #[test]
-    fn a_malformed_usd_rate_leaves_a_non_usd_account_unavailable_not_failed() {
-        let mut state = AccountSummaryState::default();
-        apply_rows(
-            &mut state,
-            &[
-                summary_row("DU123456", "NetLiquidation", "1000", "GBP"),
-                summary_row("DU123456", "ExchangeRate", "x", "USD"),
-            ],
-        );
-        // Unavailable is retried by both runtimes; a contract error is not.
-        assert!(matches!(
-            state.balance("DU123456"),
-            Err(GatewayError::Unavailable(_))
-        ));
-    }
-
-    #[test]
-    fn reads_the_usd_ledger_rate_through_one_conversion_function() {
-        // Under the documented assumption, 0.8 base units per dollar is 1.25
-        // dollars per base unit. Inverting the assumption changes only
-        // `usd_per_base_unit`, and this test with it.
-        assert_close(usd_per_base_unit(0.8), 1.25);
-        assert_eq!(usd_per_base_unit(0.0), None);
-        assert_eq!(usd_per_base_unit(-1.0), None);
-        assert_eq!(usd_per_base_unit(1e-320), None);
-    }
-
-    #[test]
-    fn requests_every_tracked_value_tag_and_the_usd_ledger() {
-        for tag in ACCOUNT_SUMMARY_VALUE_TAGS {
-            assert!(
-                ACCOUNT_SUMMARY_REQUEST_TAGS.contains(&tag),
-                "{tag} is tracked but never requested"
-            );
-        }
-        assert!(ACCOUNT_SUMMARY_REQUEST_TAGS.contains(&USD_LEDGER_TAG));
-        assert_eq!(
-            ACCOUNT_SUMMARY_REQUEST_TAGS.len(),
-            ACCOUNT_SUMMARY_VALUE_TAGS.len() + 1
-        );
-    }
-
-    fn summary_stream(
-        rows: Vec<AccountSummaryResult>,
-    ) -> impl Stream<Item = Result<AccountSummaryResult, ibapi::Error>> + Unpin {
-        stream::iter(rows.into_iter().map(Ok))
-    }
-
-    #[tokio::test]
-    async fn collects_the_initial_snapshot_then_reports_only_changes() {
-        let mut state = AccountSummaryState::default();
-        let mut initial = summary_stream(vec![
-            AccountSummaryResult::Summary(summary_row("DU123456", "NetLiquidation", "100", "USD")),
-            AccountSummaryResult::Summary(summary_row("DU123456", "AvailableFunds", "40", "USD")),
-            AccountSummaryResult::End,
-        ]);
-        assert!(
-            apply_until_snapshot_end(&mut initial, &mut state, "DU123456")
-                .await
-                .unwrap()
-        );
-        assert_eq!(state.summary().available_funds_usd, Some(40.0));
-
-        let mut updates = summary_stream(vec![
-            AccountSummaryResult::Summary(summary_row("DU123456", "NetLiquidation", "100", "USD")),
-            AccountSummaryResult::Summary(summary_row("DU123456", "CashBalance", "5", "USD")),
-            AccountSummaryResult::End,
-            AccountSummaryResult::Summary(summary_row("DU123456", "TotalCashValue", "12", "USD")),
-        ]);
-        assert!(
-            apply_until_account_change(&mut updates, &mut state, "DU123456")
-                .await
-                .unwrap()
-        );
-        assert_eq!(state.summary().total_cash_usd, Some(12.0));
-        assert!(
-            !apply_until_account_change(&mut updates, &mut state, "DU123456")
-                .await
-                .unwrap()
-        );
-
-        let mut closed = summary_stream(Vec::new());
-        assert!(
-            !apply_until_snapshot_end(&mut closed, &mut state, "DU123456")
-                .await
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn selects_one_managed_account_or_requires_an_explicit_choice() {
-        let single = vec!["DU123456".to_string()];
-        assert_eq!(
-            select_account(&single, None).expect("one account is unambiguous"),
-            "DU123456"
-        );
-
-        let multiple = vec!["DU123456".to_string(), "DU654321".to_string()];
-        assert!(matches!(
-            select_account(&multiple, None),
-            Err(GatewayError::Input(message))
-                if message == "select one of the accounts returned by IBKR"
-        ));
-        assert_eq!(
-            select_account(&multiple, Some("DU654321")).expect("managed account is selectable"),
-            "DU654321"
-        );
-        assert!(matches!(
-            select_account(&multiple, Some("DU000000")),
-            Err(GatewayError::Input(message))
-                if message == "configured account is not returned by IBKR"
-        ));
-    }
-
-    #[test]
-    fn routes_resolved_stock_market_data_through_smart() {
-        let contract = Contract {
-            contract_id: 123_456,
-            symbol: "INBX".into(),
-            security_type: SecurityType::Stock,
-            exchange: "BEST".into(),
-            primary_exchange: "NASDAQ".into(),
-            currency: "USD".into(),
-            ..Default::default()
-        };
-
-        let routed = route_stock_market_data_contract(contract);
-
-        assert_eq!(routed.contract_id, 123_456);
-        assert_eq!(routed.exchange.as_str(), "SMART");
-        assert_eq!(routed.primary_exchange.as_str(), "NASDAQ");
-
-        let direct = Contract {
-            exchange: "ARCA".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            route_stock_market_data_contract(direct).exchange.as_str(),
-            "ARCA"
-        );
-    }
-
-    #[test]
-    fn classifies_only_hmds_no_data_as_an_empty_history_result() {
-        let no_data = ibapi::Error::Notice(ibapi::Notice {
-            code: 162,
-            message: "Historical Market Data Service error message:HMDS query returned no data: INBX@SMART Trades".to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        });
-        let pacing = ibapi::Error::Notice(ibapi::Notice {
-            code: 162,
-            message: "Historical data request pacing violation".to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        });
-        let rejected = ibapi::Error::Notice(ibapi::Notice {
-            code: 162,
-            message: "Historical Market Data Service error message:No market data permissions"
-                .to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        });
-
-        assert!(is_empty_historical_data_error(&no_data));
-        assert!(!is_empty_historical_data_error(&pacing));
-        assert!(!is_empty_historical_data_error(&rejected));
-        assert!(!is_empty_historical_data_error(
-            &ibapi::Error::ConnectionReset
-        ));
-    }
-
-    #[tokio::test]
-    async fn keeps_account_summary_open_after_the_initial_snapshot() {
-        let net_liquidation =
-            |account: &str, value: &str| {
-                Ok::<AccountSummaryResult, ibapi::Error>(AccountSummaryResult::Summary(
-                    summary_row(account, "NetLiquidation", value, "USD"),
-                ))
-            };
-        let mut summaries = stream::iter(vec![
-            Ok::<AccountSummaryResult, ibapi::Error>(AccountSummaryResult::End),
-            net_liquidation("DU999999", "999.00"),
-            net_liquidation("DU123456", "26.73"),
-            net_liquidation("DU123456", "27.50"),
-        ]);
-        let mut state = AccountSummaryState::default();
-
-        assert!(
-            apply_until_snapshot_end(&mut summaries, &mut state, "DU123456")
-                .await
-                .unwrap()
-        );
-        assert!(
-            apply_until_account_change(&mut summaries, &mut state, "DU123456")
-                .await
-                .unwrap()
-        );
-        let first = state.balance("DU123456").expect("first streamed value");
-        assert!(
-            apply_until_account_change(&mut summaries, &mut state, "DU123456")
-                .await
-                .unwrap()
-        );
-        let second = state.balance("DU123456").expect("changed streamed value");
-
-        assert_eq!(first.balance_usd, 26.73);
-        assert_eq!(second.balance_usd, 27.50);
-    }
-
-    fn order_request() -> OrderRequest {
-        OrderRequest {
-            version: PROTOCOL_VERSION,
-            connection_id: Some("connection-1".to_string()),
-            provider: "ibkr".to_string(),
-            instrument: "756733".to_string(),
-            instrument_kind: InstrumentKind::Stock,
-            side: "buy".to_string(),
-            size_usd: 1_000.0,
-            quantity: Some(1.0),
-            order_type: "limit".to_string(),
-            limit_price: Some(650.25),
-            stop_price: None,
-            time_in_force: "ioc".to_string(),
-            market_slippage_bps: Some(25),
-            trailing_percent: None,
-            limit_offset: None,
-            outside_rth: false,
-            algo: None,
-            reduce_only: false,
-            post_only: false,
-            account_ref: Some("U1234567".to_string()),
-            customer_order_id: CUSTOMER_ORDER_ID.to_string(),
-            protection: None,
-        }
-    }
-
-    const CUSTOMER_ORDER_ID: &str = "sunk-0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21";
-    const OTHER_CUSTOMER_ORDER_ID: &str = "sunk-7a1c2e3d-5b6f-4a8b-9c0d-1e2f3a4b5c6d";
-
-    fn test_gateway() -> Gateway {
-        Gateway::new(GatewayConfig::standard(DEFAULT_BRIDGE_CLIENT_ID).expect("config"))
-            .expect("gateway")
-    }
-
-    fn reconcile_request(customer_order_id: &str, release: bool) -> ReconcileOrderRequest {
-        ReconcileOrderRequest {
-            version: PROTOCOL_VERSION,
-            connection_id: Some("connection-1".to_string()),
-            provider: "ibkr".to_string(),
-            account_ref: "U1234567".to_string(),
-            customer_order_id: customer_order_id.to_string(),
-            release,
-        }
-    }
-
-    fn provider_order(
-        order_ref: &str,
-        account: &str,
-        status: OrderStatusKind,
-        filled_quantity: f64,
-    ) -> OrderData {
-        OrderData {
-            order_id: 42,
-            order: Order {
-                order_ref: order_ref.to_string(),
-                account: account.to_string(),
-                filled_quantity,
-                ..Default::default()
-            },
-            order_state: ibapi::orders::OrderState {
-                status,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn customer_order_ids_must_be_prefixed_lowercase_uuids() {
-        assert!(validate_customer_order_id(CUSTOMER_ORDER_ID).is_ok());
-        for invalid in [
-            "",
-            "sunk-test",
-            "0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21",
-            "sunk-0F8B6F1E-4C1D-4A53-9A3E-2D7F5C9B8E21",
-            "sunk-0f8b6f1e4c1d4a539a3e2d7f5c9b8e21",
-            "sunk-0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21 ",
-        ] {
-            assert!(
-                matches!(
-                    validate_customer_order_id(invalid),
-                    Err(GatewayError::Input(_))
-                ),
-                "{invalid:?} must be rejected"
-            );
-        }
-        let mut request = order_request();
-        request.customer_order_id = "sunk-test".to_string();
-        assert!(matches!(
-            validate_order_request(&request),
-            Err(GatewayError::Input(message)) if message.contains("customerOrderId")
-        ));
-    }
-
-    #[test]
-    fn order_reference_reconciliation_requires_an_exact_match() {
-        let orders = vec![
-            provider_order(
-                OTHER_CUSTOMER_ORDER_ID,
-                "U1234567",
-                OrderStatusKind::Submitted,
-                0.0,
-            ),
-            provider_order(
-                &CUSTOMER_ORDER_ID.to_uppercase(),
-                "U1234567",
-                OrderStatusKind::Submitted,
-                0.0,
-            ),
-            provider_order(
-                CUSTOMER_ORDER_ID,
-                "U7654321",
-                OrderStatusKind::Submitted,
-                0.0,
-            ),
-        ];
-        assert_eq!(
-            match_order_reference(
-                &orders,
-                "U1234567",
-                CUSTOMER_ORDER_ID,
-                ReconcileOrderState::Open,
-            ),
-            None
-        );
-        assert_eq!(
-            match_order_reference(
-                &[],
-                "U1234567",
-                CUSTOMER_ORDER_ID,
-                ReconcileOrderState::Open
-            ),
-            None
-        );
-
-        let mut with_match = orders;
-        with_match.push(provider_order(
-            CUSTOMER_ORDER_ID,
-            "U1234567",
-            OrderStatusKind::PreSubmitted,
-            0.0,
-        ));
-        assert_eq!(
-            match_order_reference(
-                &with_match,
-                "U1234567",
-                CUSTOMER_ORDER_ID,
-                ReconcileOrderState::Open,
-            ),
-            Some(FoundOrderReference {
-                state: ReconcileOrderState::Open,
-                status: "resting",
-                order_id: Some(42),
-            })
-        );
-    }
-
-    #[test]
-    fn completed_order_reconciliation_keeps_partial_fills_accepted() {
-        let cases = [
-            (OrderStatusKind::Filled, 1.0, "filled"),
-            (OrderStatusKind::Cancelled, 0.5, "accepted"),
-            (OrderStatusKind::Cancelled, 0.0, "rejected"),
-            (OrderStatusKind::Inactive, 0.0, "rejected"),
-            (OrderStatusKind::ApiPending, 0.0, "accepted"),
-        ];
-        for (status, filled, expected) in cases {
-            let order = provider_order(CUSTOMER_ORDER_ID, "", status, filled);
-            let found = match_order_reference(
-                std::slice::from_ref(&order),
-                "U1234567",
-                CUSTOMER_ORDER_ID,
-                ReconcileOrderState::Completed,
-            )
-            .expect("an empty provider account keeps the unique reference match");
-            assert_eq!(found.status, expected, "{status:?} with {filled} filled");
-        }
-    }
-
-    #[test]
-    fn execution_reconciliation_requires_the_exact_order_reference() {
-        let execution = |order_reference: &str, account: &str| ExecutionData {
-            execution: ibapi::orders::Execution {
-                order_id: 42,
-                order_reference: order_reference.to_string(),
-                account_number: account.to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(
-            match_execution_reference(
-                &[
-                    execution(OTHER_CUSTOMER_ORDER_ID, "U1234567"),
-                    execution(CUSTOMER_ORDER_ID, "U7654321"),
-                ],
-                "U1234567",
-                CUSTOMER_ORDER_ID,
-            ),
-            None
-        );
-        assert_eq!(
-            match_execution_reference(
-                &[execution(CUSTOMER_ORDER_ID, "U1234567")],
-                "U1234567",
-                CUSTOMER_ORDER_ID,
-            ),
-            Some(FoundOrderReference {
-                state: ReconcileOrderState::Executed,
-                status: "accepted",
-                order_id: Some(42),
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn unresolved_account_block_returns_the_earlier_reference_without_submitting() {
-        let gateway = test_gateway();
-        gateway
-            .pending_orders
-            .lock()
-            .await
-            .insert("U1234567".to_string(), OTHER_CUSTOMER_ORDER_ID.to_string());
-
-        let response = gateway
-            .order(order_request())
-            .await
-            .expect("blocked orders return before connecting");
-
-        assert_eq!(response.status, "indeterminate");
-        assert_eq!(
-            response.customer_order_id.as_deref(),
-            Some(OTHER_CUSTOMER_ORDER_ID)
-        );
-        assert!(response.message.contains("was not sent"));
-    }
-
-    #[tokio::test]
-    async fn operator_release_drops_only_the_matching_local_block() {
-        let gateway = test_gateway();
-        gateway
-            .pending_orders
-            .lock()
-            .await
-            .insert("U1234567".to_string(), CUSTOMER_ORDER_ID.to_string());
-
-        let other = gateway
-            .reconcile_order(reconcile_request(OTHER_CUSTOMER_ORDER_ID, true))
-            .await
-            .expect("release does not query IBKR");
-        assert_eq!(other.state, ReconcileOrderState::Released);
-        assert_eq!(
-            gateway
-                .pending_orders
-                .lock()
-                .await
-                .get("U1234567")
-                .map(String::as_str),
-            Some(CUSTOMER_ORDER_ID)
-        );
-
-        gateway
-            .reconcile_order(reconcile_request(CUSTOMER_ORDER_ID, true))
-            .await
-            .expect("release does not query IBKR");
-        assert!(gateway.pending_orders.lock().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn reconciliation_validates_the_order_reference_before_provider_access() {
-        let gateway = test_gateway();
-        let mut request = reconcile_request("sunk-test", false);
-        assert!(matches!(
-            gateway.reconcile_order(request).await,
-            Err(GatewayError::Input(_))
-        ));
-        request = reconcile_request(CUSTOMER_ORDER_ID, false);
-        request.account_ref = " ".to_string();
-        assert!(matches!(
-            gateway.reconcile_order(request).await,
-            Err(GatewayError::Input(_))
-        ));
-    }
-
-    #[test]
-    fn standard_configuration_prefers_paper_and_uses_distinct_client_ids() {
-        let bridge = GatewayConfig::standard(DEFAULT_BRIDGE_CLIENT_ID).expect("bridge config");
-        let desktop = GatewayConfig::standard(DEFAULT_DESKTOP_CLIENT_ID).expect("desktop config");
-        assert_eq!(bridge.addresses()[0].port(), 4002);
-        assert_eq!(bridge.addresses()[1].port(), 4001);
-        assert_ne!(bridge.client_id(), desktop.client_id());
-        assert_ne!(bridge.client_id(), bridge.detection_client_id());
-        assert_ne!(desktop.client_id(), desktop.detection_client_id());
-        assert_ne!(bridge.detection_client_id(), desktop.detection_client_id());
-    }
-
-    #[test]
-    fn configuration_rejects_non_loopback_and_client_zero() {
-        assert!(GatewayConfig::new(vec!["0.0.0.0:4002".parse().unwrap()], 1).is_err());
-        assert!(GatewayConfig::standard(0).is_err());
-        assert!(GatewayConfig::standard(i32::MAX).is_err());
-        assert!(parse_gateway_address("localhost:4002").is_err());
-    }
-
-    #[test]
-    fn order_builder_keeps_precaution_overrides_disabled() {
-        let order = build_order(&order_request(), "U1234567", "sunk-test");
-        assert!(order.transmit);
-        assert!(!order.override_percentage_constraints);
-        assert!(order.advanced_error_override.is_empty());
-        assert_eq!(order.order_ref, "sunk-test");
-        assert_eq!(order.account, "U1234567");
-    }
-
-    #[test]
-    fn cash_sized_stock_order_uses_cash_quantity() {
-        let mut request = order_request();
-        request.quantity = None;
-        request.order_type = "market".to_string();
-        request.limit_price = None;
-        let order = build_order(&request, "U1234567", "sunk-test");
-        assert_eq!(order.total_quantity, 0.0);
-        assert_eq!(order.cash_qty, Some(1_000.0));
-    }
-
-    #[test]
-    fn stop_market_order_uses_native_stop_trigger() {
-        let mut request = order_request();
-        request.order_type = "stop_market".to_string();
-        request.limit_price = None;
-        request.stop_price = Some(640.0);
-        request.market_slippage_bps = None;
-
-        validate_order_request(&request).expect("stop-market request is supported");
-        let order = build_order(&request, "U1234567", "sunk-test");
-
-        assert_eq!(order.order_type, "STP");
-        assert_eq!(order.aux_price, Some(640.0));
-        assert_eq!(order.limit_price, None);
-    }
-
-    /// A request of `order_type` carrying exactly the fields the type uses.
-    fn typed_request(order_type: OrderType) -> OrderRequest {
-        let mut request = order_request();
-        request.order_type = order_type.wire_name().to_string();
-        request.quantity = Some(10.0);
-        request.time_in_force = if order_type.is_auction() {
-            "day"
-        } else {
-            "gtc"
-        }
-        .to_string();
-        request.limit_price = order_type.needs_limit_price().then_some(650.25);
-        request.stop_price = order_type.needs_stop_price().then_some(640.0);
-        request.trailing_percent = order_type.is_trailing().then_some(2.5);
-        request.limit_offset = (order_type == OrderType::TrailingStopLimit).then_some(0.25);
-        // Only a limit-priced type can carry a slippage cap.
-        if order_type.fills_at_market() {
-            request.market_slippage_bps = None;
-        }
-        request
-    }
-
-    #[test]
-    fn every_order_type_maps_to_its_tws_order() {
-        // (type, TWS orderType, TIF, lmtPrice, auxPrice, trailingPercent, lmtPriceOffset)
-        let expected = [
-            (
-                OrderType::Market,
-                "MKT",
-                TimeInForce::GoodTilCanceled,
-                None,
-                None,
-                None,
-                None,
-            ),
-            (
-                OrderType::Limit,
-                "LMT",
-                TimeInForce::GoodTilCanceled,
-                Some(650.25),
-                None,
-                None,
-                None,
-            ),
-            (
-                OrderType::StopMarket,
-                "STP",
-                TimeInForce::GoodTilCanceled,
-                None,
-                Some(640.0),
-                None,
-                None,
-            ),
-            (
-                OrderType::StopLimit,
-                "STP LMT",
-                TimeInForce::GoodTilCanceled,
-                Some(650.25),
-                Some(640.0),
-                None,
-                None,
-            ),
-            (
-                OrderType::TrailingStop,
-                "TRAIL",
-                TimeInForce::GoodTilCanceled,
-                None,
-                None,
-                Some(2.5),
-                None,
-            ),
-            (
-                OrderType::TrailingStopLimit,
-                "TRAIL LIMIT",
-                TimeInForce::GoodTilCanceled,
-                None,
-                None,
-                Some(2.5),
-                Some(0.25),
-            ),
-            (
-                OrderType::MarketIfTouched,
-                "MIT",
-                TimeInForce::GoodTilCanceled,
-                None,
-                Some(640.0),
-                None,
-                None,
-            ),
-            (
-                OrderType::LimitIfTouched,
-                "LIT",
-                TimeInForce::GoodTilCanceled,
-                Some(650.25),
-                Some(640.0),
-                None,
-                None,
-            ),
-            (
-                OrderType::MarketOnOpen,
-                "MKT",
-                TimeInForce::OnOpen,
-                None,
-                None,
-                None,
-                None,
-            ),
-            (
-                OrderType::LimitOnOpen,
-                "LMT",
-                TimeInForce::OnOpen,
-                Some(650.25),
-                None,
-                None,
-                None,
-            ),
-            (
-                OrderType::MarketOnClose,
-                "MOC",
-                TimeInForce::Day,
-                None,
-                None,
-                None,
-                None,
-            ),
-            (
-                OrderType::LimitOnClose,
-                "LOC",
-                TimeInForce::Day,
-                Some(650.25),
-                None,
-                None,
-                None,
-            ),
-        ];
-        assert_eq!(expected.len(), OrderType::ALL.len());
-        for (order_type, tws, tif, limit, aux, trailing, offset) in expected {
-            let request = typed_request(order_type);
-            validate_order_request(&request)
-                .unwrap_or_else(|error| panic!("{order_type:?} is valid: {error}"));
-            let order = build_order(&request, "U1234567", "sunk-test");
-            assert_eq!(order.order_type, tws, "{order_type:?}");
-            assert_eq!(order.tif, tif, "{order_type:?}");
-            assert_eq!(order.limit_price, limit, "{order_type:?}");
-            assert_eq!(order.aux_price, aux, "{order_type:?}");
-            assert_eq!(order.trailing_percent, trailing, "{order_type:?}");
-            assert_eq!(order.limit_price_offset, offset, "{order_type:?}");
-            assert_eq!(order.total_quantity, 10.0);
-            assert_eq!(order.cash_qty, None);
-            assert!(!order.outside_rth);
-            assert!(order.algo_strategy.is_empty());
-            assert_eq!(OrderType::parse(order_type.wire_name()), Some(order_type));
-        }
-    }
-
-    #[test]
-    fn every_order_type_refuses_prices_it_does_not_use() {
-        for order_type in OrderType::ALL {
-            let name = order_type.wire_name();
-            let refused = |request: OrderRequest, field: &str| {
-                let Err(GatewayError::Input(message)) = validate_order_request(&request) else {
-                    panic!("{name} must refuse {field}");
-                };
-                assert!(message.contains(field), "{name}: {message}");
-            };
-            let mut request = typed_request(order_type);
-            if order_type.needs_limit_price() {
-                request.limit_price = None;
-            } else {
-                request.limit_price = Some(650.25);
-            }
-            refused(request, "limitPrice");
-            let mut request = typed_request(order_type);
-            if order_type.needs_stop_price() {
-                request.stop_price = Some(0.0);
-            } else {
-                request.stop_price = Some(640.0);
-            }
-            refused(request, "stopPrice");
-            let mut request = typed_request(order_type);
-            request.trailing_percent = if order_type.is_trailing() {
-                Some(100.0)
-            } else {
-                Some(2.0)
-            };
-            refused(request, "trailingPercent");
-            let mut request = typed_request(order_type);
-            request.limit_offset = if order_type == OrderType::TrailingStopLimit {
-                None
-            } else {
-                Some(0.5)
-            };
-            refused(request, "limitOffset");
-            if !order_type.accepts_cash_quantity() {
-                let mut request = typed_request(order_type);
-                request.quantity = None;
-                refused(request, "explicit quantity");
-            }
-        }
-        let mut unknown = order_request();
-        unknown.order_type = "bracket".to_string();
-        let Err(GatewayError::Input(message)) = validate_order_request(&unknown) else {
-            panic!("an unknown order type is refused");
-        };
-        assert!(message.starts_with("orderType must be one of market, limit, stop_market"));
-        // Older bridges answer with this exact text; the web app reads it as
-        // "update the bridge", so this release must never send it.
-        assert_ne!(message, "orderType must be market, limit, or stop_market");
-    }
-
-    #[test]
-    fn shared_order_type_fixtures_are_valid_orders() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../fixtures/v3/contract.json"))
-                .expect("valid shared contract fixture");
-        for name in [
-            "orderRequest",
-            "advancedOrderRequest",
-            "protectedMarketOrderRequest",
-            "marketOnOpenOrderRequest",
-        ] {
-            let request: OrderRequest =
-                serde_json::from_value(fixture[name].clone()).expect("order fixture");
-            validate_order_request(&request).unwrap_or_else(|error| panic!("{name}: {error}"));
-        }
-    }
-
-    #[test]
-    fn only_relinkable_types_can_be_linked_exits() {
-        for order_type in OrderType::ALL {
-            let mut request = typed_request(order_type);
-            request.side = "sell".to_string();
-            request.reduce_only = true;
-            let result = validate_order_request(&request);
-            if order_type.links_as_exit() {
-                result.unwrap_or_else(|error| panic!("{order_type:?}: {error}"));
-                // Every type a linked exit may use is one relinking reproduces,
-                // or a market order, which fills at once.
-                assert!(
-                    order_type == OrderType::Market
-                        || linked_exits::RELINKABLE_ORDER_TYPES
-                            .contains(&order_type.tws_order_type()),
-                    "{order_type:?}"
-                );
-            } else {
-                let Err(GatewayError::Input(message)) = result else {
-                    panic!("{order_type:?} must be refused as a linked exit");
-                };
-                assert!(message.contains("linked exit"), "{message}");
-                assert!(!message.contains("IBKR does not support reduce-only"));
-            }
-        }
-    }
-
-    #[test]
-    fn auction_orders_are_day_stock_orders_inside_their_auction() {
-        for order_type in OrderType::ALL.into_iter().filter(|kind| kind.is_auction()) {
-            let mut request = typed_request(order_type);
-            request.time_in_force = "gtc".to_string();
-            assert!(matches!(
-                validate_order_request(&request),
-                Err(GatewayError::Input(message)) if message.contains("timeInForce day")
-            ));
-            let mut request = typed_request(order_type);
-            request.outside_rth = true;
-            assert!(matches!(
-                validate_order_request(&request),
-                Err(GatewayError::Input(message)) if message.contains("outside regular trading hours")
-            ));
-            let mut request = typed_request(order_type);
-            request.instrument_kind = InstrumentKind::Option;
-            assert!(matches!(
-                validate_order_request(&request),
-                Err(GatewayError::Input(message)) if message.contains("stocks only")
-            ));
-        }
-    }
-
-    #[test]
-    fn outside_rth_and_day_reach_the_tws_order() {
-        let mut request = typed_request(OrderType::StopLimit);
-        request.outside_rth = true;
-        request.time_in_force = "day".to_string();
-        validate_order_request(&request).expect("extended-hours stop limit");
-        let order = build_order(&request, "U1234567", "sunk-test");
-        assert!(order.outside_rth);
-        assert_eq!(order.tif, TimeInForce::Day);
-    }
-
-    #[test]
-    fn adaptive_algo_is_a_day_market_or_limit_order() {
-        let adaptive = OrderAlgo {
-            strategy: AlgoStrategy::Adaptive,
-            priority: crate::contract::AdaptivePriority::Urgent,
-        };
-        let mut request = typed_request(OrderType::Limit);
-        request.algo = Some(adaptive);
-        assert!(matches!(
-            validate_order_request(&request),
-            Err(GatewayError::Input(message)) if message.contains("timeInForce day")
-        ));
-        request.time_in_force = "day".to_string();
-        validate_order_request(&request).expect("adaptive day limit");
-        let order = build_order(&request, "U1234567", "sunk-test");
-        assert_eq!(order.algo_strategy, "Adaptive");
-        assert_eq!(
-            order.algo_params,
-            vec![TagValue {
-                tag: "adaptivePriority".to_string(),
-                value: "Urgent".to_string(),
-            }]
-        );
-        let mut market = typed_request(OrderType::Market);
-        market.algo = Some(adaptive);
-        market.time_in_force = "day".to_string();
-        validate_order_request(&market).expect("adaptive day market");
-        let mut stop = typed_request(OrderType::StopMarket);
-        stop.algo = Some(adaptive);
-        stop.time_in_force = "day".to_string();
-        assert!(matches!(
-            validate_order_request(&stop),
-            Err(GatewayError::Input(message)) if message.contains("only market and limit")
-        ));
-    }
-
-    #[test]
-    fn option_orders_require_quantity() {
-        let mut request = order_request();
-        request.instrument_kind = InstrumentKind::Option;
-        request.quantity = None;
-        assert!(matches!(
-            validate_order_request(&request),
-            Err(GatewayError::Input(_))
-        ));
-    }
-
-    #[test]
-    fn a_slippage_cap_is_refused_on_every_type_ibkr_fills_at_market() {
-        for order_type in OrderType::ALL {
-            let mut request = typed_request(order_type);
-            request.market_slippage_bps = Some(300);
-            let result = validate_order_request(&request);
-            if order_type.fills_at_market() {
-                assert!(
-                    matches!(
-                        &result,
-                        Err(GatewayError::Input(message))
-                            if message.starts_with(&format!(
-                                "marketSlippageBps cannot bound a {} order",
-                                order_type.wire_name()
-                            ))
-                    ),
-                    "{order_type:?}: {result:?}"
-                );
-                // The same order without the cap is valid.
-                request.market_slippage_bps = None;
-                validate_order_request(&request)
-                    .unwrap_or_else(|error| panic!("{order_type:?} uncapped: {error:?}"));
-            } else {
-                result.unwrap_or_else(|error| panic!("{order_type:?} capped: {error:?}"));
-            }
-        }
-        assert_eq!(
-            OrderType::ALL
-                .into_iter()
-                .filter(|order_type| order_type.fills_at_market())
-                .map(OrderType::tws_order_type)
-                .collect::<Vec<_>>(),
-            ["MKT", "STP", "TRAIL", "MIT", "MKT", "MOC"]
-        );
-    }
-
-    #[test]
-    fn market_slippage_is_bounded_before_submission() {
-        let mut request = order_request();
-        request.market_slippage_bps = Some(10_001);
-        assert!(matches!(
-            validate_order_request(&request),
-            Err(GatewayError::Input(_))
-        ));
-    }
-
-    #[test]
-    fn reduce_only_is_a_linked_exit_with_an_explicit_quantity() {
-        let mut request = order_request();
-        request.side = "sell".to_string();
-        request.time_in_force = "gtc".to_string();
-        request.reduce_only = true;
-        assert!(validate_order_request(&request).is_ok());
-
-        request.quantity = None;
-        assert!(matches!(
-            validate_order_request(&request),
-            Err(GatewayError::Input(message)) if message.contains("explicit quantity")
-        ));
-
-        // The phrase older bridges answer with is reserved for them: the web
-        // app falls back to an unlinked exit only when it sees it.
-        let mut post_only = order_request();
-        post_only.post_only = true;
-        let Err(GatewayError::Input(message)) = validate_order_request(&post_only) else {
-            panic!("post-only must be refused");
-        };
-        assert_eq!(message, "IBKR does not support post-only orders");
-        assert!(!message.contains("reduce-only"));
-    }
-
-    #[test]
-    fn cancellation_contract_rejects_ambiguous_native_identity() {
-        let valid = CancelOrderRequest {
-            version: PROTOCOL_VERSION,
-            connection_id: Some("ibkr-local".to_string()),
-            provider: "ibkr".to_string(),
-            order_id: 42,
-            account_ref: Some("DU123456".to_string()),
-        };
-        assert!(validate_cancel_order_request(&valid).is_ok());
-
-        let invalid_order = CancelOrderRequest {
-            order_id: 0,
-            ..valid
-        };
-        assert!(matches!(
-            validate_cancel_order_request(&invalid_order),
-            Err(GatewayError::Input(message)) if message.contains("orderId")
-        ));
-    }
-
-    #[test]
-    fn account_orders_report_only_blocking_oca_groups_with_parent_and_fill() {
-        let open = |oca_group: &str, oca_type: OcaType, parent_id: i32, filled: f64| OrderData {
-            order_id: 42,
-            contract: Contract {
-                contract_id: 265_598,
-                symbol: "AAPL".into(),
-                security_type: SecurityType::Stock,
-                ..Default::default()
-            },
-            order: Order {
-                account: "DU123456".to_string(),
-                action: Action::Sell,
-                total_quantity: 10.0,
-                filled_quantity: filled,
-                order_type: "STP".to_string(),
-                aux_price: Some(190.0),
-                oca_group: oca_group.to_string(),
-                oca_type,
-                parent_id,
-                ..Default::default()
-            },
-            order_state: ibapi::orders::OrderState {
-                status: OrderStatusKind::Submitted,
-                ..Default::default()
-            },
-        };
-        let linked = normalize_account_order(open("oca-sunk-a", OcaType::ReduceWithBlock, 0, 0.0))
-            .expect("normalized order");
-        assert_eq!(linked.oca_group.as_deref(), Some("oca-sunk-a"));
-        assert_eq!(linked.parent_id, None);
-        assert_eq!(linked.filled_quantity, None);
-        let child = normalize_account_order(open("oca-x", OcaType::CancelWithBlock, 41, 4.0))
-            .expect("normalized order");
-        assert_eq!(child.oca_group.as_deref(), Some("oca-x"));
-        assert_eq!(child.parent_id, Some(41));
-        assert_eq!(child.filled_quantity, Some(4.0));
-        // Without block the group can overfill, and a blank name is no group.
-        for (group, oca_type) in [
-            ("oca-y", OcaType::ReduceWithoutBlock),
-            ("   ", OcaType::ReduceWithBlock),
-            ("", OcaType::None),
-        ] {
-            let order =
-                normalize_account_order(open(group, oca_type, 0, 0.0)).expect("normalized order");
-            assert_eq!(order.oca_group, None, "{group:?} {oca_type:?}");
-        }
-    }
-
-    #[test]
-    fn account_orders_report_their_order_type_and_trailing_stop() {
-        let open = |order_type: &str, tif: TimeInForce, aux: Option<f64>| OrderData {
-            order_id: 42,
-            contract: Contract {
-                contract_id: 265_598,
-                symbol: "AAPL".into(),
-                security_type: SecurityType::Stock,
-                ..Default::default()
-            },
-            order: Order {
-                account: "DU123456".to_string(),
-                action: Action::Sell,
-                total_quantity: 10.0,
-                order_type: order_type.to_string(),
-                tif,
-                limit_price: Some(185.0),
-                aux_price: aux,
-                trail_stop_price: Some(188.5),
-                ..Default::default()
-            },
-            order_state: ibapi::orders::OrderState {
-                status: OrderStatusKind::Submitted,
-                ..Default::default()
-            },
-        };
-        let gtc = TimeInForce::GoodTilCanceled;
-        for (tws, tif, expected) in [
-            ("LMT", gtc.clone(), Some(OrderType::Limit)),
-            ("MKT", TimeInForce::Day, Some(OrderType::Market)),
-            ("STP", gtc.clone(), Some(OrderType::StopMarket)),
-            ("STP LMT", gtc.clone(), Some(OrderType::StopLimit)),
-            ("TRAIL", gtc.clone(), Some(OrderType::TrailingStop)),
-            (
-                "TRAIL LIMIT",
-                gtc.clone(),
-                Some(OrderType::TrailingStopLimit),
-            ),
-            ("MIT", gtc.clone(), Some(OrderType::MarketIfTouched)),
-            ("LIT", gtc.clone(), Some(OrderType::LimitIfTouched)),
-            ("MKT", TimeInForce::OnOpen, Some(OrderType::MarketOnOpen)),
-            ("LMT", TimeInForce::OnOpen, Some(OrderType::LimitOnOpen)),
-            ("MOC", TimeInForce::Day, Some(OrderType::MarketOnClose)),
-            ("LOC", TimeInForce::Day, Some(OrderType::LimitOnClose)),
-            // A type the bridge never places is reported as unknown.
-            ("REL", gtc.clone(), None),
-        ] {
-            let order = normalize_account_order(open(tws, tif, Some(190.0))).expect("normalized");
-            assert_eq!(order.order_type, expected, "{tws}");
-        }
-        let unknown =
-            normalize_account_order(open("REL", gtc.clone(), Some(190.0))).expect("normalized");
-        assert_eq!(
-            serde_json::to_value(&unknown).expect("serialized")["orderType"],
-            serde_json::Value::Null,
-            "an unknown type is null, never omitted"
-        );
-
-        // A plain stop's trigger is its `auxPrice`.
-        let stop =
-            normalize_account_order(open("STP", gtc.clone(), Some(190.0))).expect("normalized");
-        assert_eq!(stop.trigger_price, Some(190.0));
-        // An amount trailing stop's `auxPrice` is its trailing amount, so its
-        // trigger is the trail stop price, as for a percent trailing stop.
-        for aux in [Some(1.25), None] {
-            let trailing =
-                normalize_account_order(open("TRAIL", gtc.clone(), aux)).expect("normalized");
-            assert_eq!(trailing.trigger_price, Some(188.5), "{aux:?}");
-        }
-    }
-
-    #[test]
-    fn account_orders_report_time_in_force_extended_hours_and_algo() {
-        let open = |tif: TimeInForce, outside_rth: bool, algo: &str, params: Vec<TagValue>| {
-            normalize_account_order(OrderData {
-                order_id: 42,
-                contract: Contract {
-                    contract_id: 265_598,
-                    symbol: "AAPL".into(),
-                    security_type: SecurityType::Stock,
-                    ..Default::default()
-                },
-                order: Order {
-                    account: "DU123456".to_string(),
-                    action: Action::Sell,
-                    total_quantity: 10.0,
-                    order_type: "LMT".to_string(),
-                    limit_price: Some(200.0),
-                    tif,
-                    outside_rth,
-                    algo_strategy: algo.to_string(),
-                    algo_params: params,
-                    ..Default::default()
-                },
-                order_state: ibapi::orders::OrderState {
-                    status: OrderStatusKind::Submitted,
-                    ..Default::default()
-                },
-            })
-            .expect("normalized order")
-        };
-        let priority = |value: &str| {
-            vec![TagValue {
-                tag: "adaptivePriority".to_string(),
-                value: value.to_string(),
-            }]
-        };
-
-        let plain = open(TimeInForce::GoodTilCanceled, false, "", Vec::new());
-        assert_eq!(plain.order_type, Some(OrderType::Limit));
-        assert_eq!(plain.time_in_force.as_deref(), Some("gtc"));
-        assert!(!plain.outside_rth);
-        assert_eq!(plain.algo, None);
-        let value = serde_json::to_value(&plain).expect("serialized");
-        assert_eq!(value["timeInForce"], "gtc");
-        assert_eq!(value["outsideRth"], false);
-        assert_eq!(value["algo"], serde_json::Value::Null, "never omitted");
-
-        let extended = open(TimeInForce::Day, true, "Adaptive", priority("Patient"));
-        assert_eq!(extended.order_type, Some(OrderType::Limit));
-        assert_eq!(extended.time_in_force.as_deref(), Some("day"));
-        assert!(extended.outside_rth);
-        assert_eq!(
-            extended.algo,
-            Some(OrderAlgo {
-                strategy: AlgoStrategy::Adaptive,
-                priority: AdaptivePriority::Patient,
-            })
-        );
-        // IBKR's default priority applies when the parameter is absent.
-        let default_priority = open(TimeInForce::Day, false, "Adaptive", Vec::new());
-        assert_eq!(
-            default_priority.algo.map(|algo| algo.priority),
-            Some(AdaptivePriority::Normal)
-        );
-
-        // An algo or priority the bridge does not place, or a time in force
-        // it does not send, cannot be re-placed as reported.
-        for unplaceable in [
-            open(TimeInForce::Day, false, "Vwap", Vec::new()),
-            open(TimeInForce::Day, false, "Adaptive", priority("Hurried")),
-        ] {
-            assert_eq!(unplaceable.order_type, None);
-            assert_eq!(unplaceable.algo, None);
-        }
-        for (tif, expected) in [
-            (TimeInForce::ImmediateOrCancel, Some("ioc")),
-            (TimeInForce::FillOrKill, Some("fok")),
-            (TimeInForce::OnOpen, Some("day")),
-            (TimeInForce::GoodTilDate, None),
-            (TimeInForce::DayTilCanceled, None),
-        ] {
-            let order = open(tif.clone(), false, "", Vec::new());
-            assert_eq!(order.time_in_force.as_deref(), expected, "{tif:?}");
-        }
-    }
-
-    #[test]
-    fn indeterminate_cancellation_requires_open_order_reconciliation() {
-        let response =
-            cancel_indeterminate_response("DU123456".to_string(), 42, "the local transport closed");
-        assert!(!response.ok);
-        assert_eq!(response.status, "indeterminate");
-        assert_eq!(response.order_id.as_deref(), Some("42"));
-        assert!(response.message.contains("Reconcile open orders"));
-    }
-
-    #[test]
-    fn malformed_price_rules_fail_closed() {
-        assert!(
-            validate_price_rules(&[PriceIncrementRule {
-                lower_edge: 0.0,
-                increment: f64::NAN,
-            }])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn limit_prices_must_follow_the_active_market_rule() {
-        let rules = vec![
-            PriceIncrementRule {
-                lower_edge: 0.0,
-                increment: 0.01,
-            },
-            PriceIncrementRule {
-                lower_edge: 3.0,
-                increment: 0.05,
-            },
-        ];
-        assert!(validate_price_increment("limitPrice", 2.99, &rules).is_ok());
-        assert!(validate_price_increment("limitPrice", 3.03, &rules).is_err());
-        assert!(validate_price_increment("limitPrice", 3.05, &rules).is_ok());
-    }
-
-    #[test]
-    fn option_strikes_are_bounded_on_each_side() {
-        let strikes = select_strikes(&[95.0, 97.5, 100.0, 102.5, 105.0], 100.0, 1);
-        assert_eq!(strikes, vec![100.0, 102.5]);
-    }
-
-    #[test]
-    fn provider_option_rights_serialize_as_canonical_contract_values() {
-        let call = normalize_option_right(Some(OptionRight::Call)).expect("call is supported");
-        let put = normalize_option_right(Some(OptionRight::Put)).expect("put is supported");
-
-        assert_eq!(serde_json::to_value(call).unwrap(), "call");
-        assert_eq!(serde_json::to_value(put).unwrap(), "put");
-        assert!(normalize_option_right(None).is_err());
-    }
-
-    #[test]
-    fn missing_smart_option_chain_is_normal_unavailability() {
-        assert!(
-            select_smart_option_chain(vec![OptionChain {
-                exchange: "CBOE".to_string(),
-                trading_class: "DAAQ".to_string(),
-                multiplier: "100".to_string(),
-                expirations: vec!["20260918".to_string()],
-                strikes: vec![10.0],
-                ..Default::default()
-            }])
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn smart_option_chain_selection_keeps_the_richest_definition() {
-        let selected = select_smart_option_chain(vec![
-            OptionChain {
-                exchange: "SMART".to_string(),
-                trading_class: "SPY".to_string(),
-                multiplier: "100".to_string(),
-                expirations: vec!["20260918".to_string()],
-                strikes: vec![600.0],
-                ..Default::default()
-            },
-            OptionChain {
-                exchange: "SMART".to_string(),
-                trading_class: "SPYW".to_string(),
-                multiplier: "100".to_string(),
-                expirations: vec!["20260918".to_string(), "20260925".to_string()],
-                strikes: vec![600.0, 605.0],
-                ..Default::default()
-            },
-        ])
-        .expect("a SMART chain should be selected");
-
-        assert_eq!(selected.trading_class, "SPYW");
-    }
-
-    #[tokio::test]
-    async fn provider_timeout_maps_elapsed_operations_to_unavailable() {
-        let result = provider_timeout(
-            Duration::from_millis(1),
-            "test operation",
-            std::future::pending::<Result<(), GatewayError>>(),
-        )
-        .await;
-        assert!(matches!(result, Err(GatewayError::Unavailable(_))));
-    }
-
-    #[test]
-    fn provider_rejections_are_distinct_from_gateway_transport_loss() {
-        let rejected = provider_error(
-            "market data",
-            ibapi::Error::Notice(ibapi::Notice {
-                code: 10189,
-                message: "Requested market data requires an additional subscription".to_string(),
-                error_time: None,
-                advanced_order_reject_json: String::new(),
-            }),
-        );
-        let disconnected = provider_error("market data", ibapi::Error::ConnectionReset);
-        let malformed = provider_error(
-            "market data",
-            ibapi::Error::UnexpectedResponse("malformed tick".to_string()),
-        );
-
-        assert!(matches!(rejected, GatewayError::Provider(_)));
-        assert!(matches!(disconnected, GatewayError::Unavailable(_)));
-        assert!(matches!(malformed, GatewayError::Provider(_)));
-    }
-
-    #[test]
-    fn option_resolution_skips_only_missing_contracts() {
-        let missing = contract_lookup_error(
-            "option contract details",
-            ibapi::Error::Notice(ibapi::Notice {
-                code: NO_SECURITY_DEFINITION_CODE,
-                message: "No security definition found".to_string(),
-                error_time: None,
-                advanced_order_reject_json: String::new(),
-            }),
-        );
-        assert!(matches!(missing, GatewayError::Contract(_)));
-        assert!(skip_expected_option_contract_miss::<()>(Err(missing)).is_none());
-
-        let malformed = contract_lookup_error(
-            "option contract details",
-            ibapi::Error::UnexpectedResponse("malformed contract details".to_string()),
-        );
-        assert!(matches!(
-            skip_expected_option_contract_miss::<()>(Err(malformed)),
-            Some(Err(GatewayError::Provider(_)))
-        ));
-    }
-
-    #[test]
-    fn empty_normalized_option_chain_fails_closed() {
-        assert!(matches!(
-            require_option_contracts::<()>(Vec::new(), "AAPL"),
-            Err(GatewayError::Contract(_))
-        ));
-    }
-
-    fn price_tick(tick_type: TickType, price: f64) -> TickTypes {
-        TickTypes::Price(ibapi::market_data::realtime::TickPrice {
-            tick_type,
-            price,
-            ..Default::default()
-        })
-    }
-
-    fn quote_state() -> StockQuoteState {
-        StockQuoteState::new("SPY".to_string(), 756_733, "USD".to_string(), Vec::new())
-    }
-
-    type TickItem = Result<SubscriptionItem<TickTypes>, ibapi::Error>;
-
-    fn data(tick: TickTypes) -> TickItem {
-        Ok(SubscriptionItem::Data(tick))
-    }
-
-    #[tokio::test]
-    async fn a_failed_tick_rule_lookup_is_retried_never_cached_as_absent() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        let attempts = Arc::new(AtomicU32::new(0));
-        let counted = Arc::clone(&attempts);
-        let rules = vec![PriceIncrementRule {
-            lower_edge: 0.0,
-            increment: 0.05,
-        }];
-        let found = rules.clone();
-        let mut receiver = spawn_retrying_price_rules(
-            move || {
-                let attempt = counted.fetch_add(1, Ordering::SeqCst) + 1;
-                let found = found.clone();
-                async move {
-                    if attempt <= 2 {
-                        Err(GatewayError::Unavailable(
-                            "IBKR stock price increments timed out".to_string(),
-                        ))
-                    } else {
-                        Ok(found)
-                    }
-                }
-            },
-            |_| Duration::from_millis(1),
-        );
-        // Nothing is published while lookups fail.
-        assert_eq!(*receiver.borrow(), None);
-        tokio::time::timeout(Duration::from_secs(5), receiver.changed())
-            .await
-            .expect("rules arrive")
-            .expect("lookup task alive");
-        assert_eq!(*receiver.borrow_and_update(), Some(rules.clone()));
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-
-        // The quote carries them once they arrive, and only a change counts.
-        let mut state = quote_state();
-        assert!(state.set_price_increment_rules(rules.clone()));
-        assert!(!state.set_price_increment_rules(rules.clone()));
-        state.apply(price_tick(TickType::Bid, 650.2), 1_000);
-        state.apply(TickTypes::MarketDataType(MarketDataType::Realtime), 1_000);
-        let quote = state.quote().expect("live quote");
-        assert_eq!(quote.price_increment_rules, rules);
-    }
-
-    #[tokio::test]
-    async fn a_tick_rule_lookup_stops_once_the_subscription_is_gone() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        let attempts = Arc::new(AtomicU32::new(0));
-        let counted = Arc::clone(&attempts);
-        let receiver = spawn_retrying_price_rules(
-            move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-                async { Err(GatewayError::Provider("market rule failed".to_string())) }
-            },
-            |_| Duration::from_millis(5),
-        );
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        drop(receiver);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let after_drop = attempts.load(Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(attempts.load(Ordering::SeqCst), after_drop);
-        assert!(after_drop >= 2, "it retried while subscribed");
-    }
-
-    /// A fake client whose market-rule answers, like `ibapi`'s, reach every
-    /// lookup in flight, and arrive out of order: rule 1 answers slowly and
-    /// every other rule fast.
-    #[derive(Clone)]
-    struct BroadcastRuleServer {
-        answers: tokio::sync::broadcast::Sender<(i32, Vec<PriceIncrementRule>)>,
-        requests: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl BroadcastRuleServer {
-        fn new() -> Self {
-            Self {
-                answers: tokio::sync::broadcast::channel(16).0,
-                requests: Arc::default(),
-            }
-        }
-
-        fn increments(rule_id: i32) -> Vec<PriceIncrementRule> {
-            vec![PriceIncrementRule {
-                lower_edge: 0.0,
-                increment: f64::from(rule_id) / 100.0,
-            }]
-        }
-
-        fn fetch(
-            &self,
-            rule_id: i32,
-        ) -> impl Future<Output = Result<(i32, Vec<PriceIncrementRule>), GatewayError>> + use<>
-        {
-            let mut answers = self.answers.subscribe();
-            let sender = self.answers.clone();
-            self.requests
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let delay = Duration::from_millis(if rule_id == 1 { 60 } else { 5 });
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let _ = sender.send((rule_id, Self::increments(rule_id)));
-            });
-            // Like `Client::market_rule`: the first answer to arrive.
-            async move {
-                answers
-                    .recv()
-                    .await
-                    .map_err(|_| GatewayError::Unavailable("closed".to_string()))
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn concurrent_market_rule_lookups_each_get_their_own_rule() {
-        // Without serialization the fake reproduces the bug: the slow
-        // lookup for rule 1 reads rule 2's faster answer.
-        let server = BroadcastRuleServer::new();
-        let (raced, _) = tokio::join!(server.fetch(1), server.fetch(2));
-        assert_eq!(raced.expect("an answer").0, 2);
-
-        let server = BroadcastRuleServer::new();
-        let cache = MarketRuleCache::default();
-        let (first, second) = tokio::join!(
-            cache.get(1, |id| server.fetch(id)),
-            cache.get(2, |id| server.fetch(id)),
-        );
-        assert_eq!(first.expect("rule 1"), BroadcastRuleServer::increments(1));
-        assert_eq!(second.expect("rule 2"), BroadcastRuleServer::increments(2));
-        // A known rule is not requested again.
-        let again = cache
-            .get(1, |id| server.fetch(id))
-            .await
-            .expect("cached rule 1");
-        assert_eq!(again, BroadcastRuleServer::increments(1));
-        assert_eq!(server.requests.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn an_answer_for_another_market_rule_is_refused_and_not_cached() {
-        let cache = MarketRuleCache::default();
-        let wrong = cache
-            .get(3, |_| async { Ok((4, BroadcastRuleServer::increments(4))) })
-            .await;
-        assert!(
-            matches!(&wrong, Err(GatewayError::Provider(message)) if message.contains("market rule 4 to a request for 3")),
-            "{wrong:?}"
-        );
-        let right = cache
-            .get(3, |id| async move {
-                Ok((id, BroadcastRuleServer::increments(id)))
-            })
-            .await
-            .expect("rule 3");
-        assert_eq!(right, BroadcastRuleServer::increments(3));
-        // Malformed increments are refused and not cached either.
-        let malformed = cache
-            .get(5, |id| async move {
-                Ok((
-                    id,
-                    vec![PriceIncrementRule {
-                        lower_edge: 0.0,
-                        increment: 0.0,
-                    }],
-                ))
-            })
-            .await;
-        assert!(matches!(malformed, Err(GatewayError::Contract(_))));
-    }
-
-    #[test]
-    fn tick_rule_retries_back_off_to_a_minute() {
-        assert_eq!(price_rules_retry_delay(1), Duration::from_secs(1));
-        assert_eq!(price_rules_retry_delay(2), Duration::from_secs(2));
-        assert_eq!(price_rules_retry_delay(4), Duration::from_secs(8));
-        assert_eq!(price_rules_retry_delay(7), Duration::from_secs(60));
-        assert_eq!(price_rules_retry_delay(u32::MAX), Duration::from_secs(60));
-    }
-
-    #[test]
-    fn stock_quote_waits_for_ibkr_to_identify_undelayed_data() {
-        let mut state = quote_state();
-        // The bid is recorded, but frozen data uses the same tick types as
-        // live data, so nothing is published until IBKR reports the mode.
-        assert!(state.apply(price_tick(TickType::Bid, 650.2), 1_000));
-        assert!(state.quote().is_none());
-
-        assert!(state.apply(TickTypes::MarketDataType(MarketDataType::Frozen), 2_000));
-        let quote = state.quote().expect("frozen quote");
-        assert_eq!(quote.data_type, QuoteDataType::Frozen);
-        assert_eq!(quote.bid, Some(650.2));
-        // The mode report does not make the bid any newer.
-        assert_eq!(quote.updated_at_ms, 1_000);
-    }
-
-    #[test]
-    fn mode_changes_republish_without_refreshing_the_quote_age() {
-        let mut state = quote_state();
-        state.apply(TickTypes::MarketDataType(MarketDataType::Realtime), 1);
-        state.apply(price_tick(TickType::Bid, 650.2), 2);
-        assert!(state.apply(TickTypes::MarketDataType(MarketDataType::Frozen), 90_000));
-        let quote = state.quote().unwrap();
-        assert_eq!(quote.data_type, QuoteDataType::Frozen);
-        assert_eq!(quote.updated_at_ms, 2);
-        assert!(!state.apply(TickTypes::MarketDataType(MarketDataType::Frozen), 95_000));
-    }
-
-    #[test]
-    fn frozen_quotes_age_from_the_last_trade() {
-        let mut state = quote_state();
-        state.apply(TickTypes::MarketDataType(MarketDataType::Frozen), 1);
-        state.apply(price_tick(TickType::Last, 650.0), 5_000_000);
-        state.apply(
-            TickTypes::String(ibapi::market_data::realtime::TickString {
-                tick_type: TickType::LastTimestamp,
-                value: "1000".to_string(),
-            }),
-            5_000_001,
-        );
-        assert_eq!(state.quote().unwrap().updated_at_ms, 1_000_000);
-
-        // Live quotes keep their arrival time even with an older last trade.
-        state.apply(
-            TickTypes::MarketDataType(MarketDataType::Realtime),
-            5_000_002,
-        );
-        assert_eq!(state.quote().unwrap().updated_at_ms, 5_000_001);
-    }
-
-    #[test]
-    fn stock_quote_classifies_every_market_data_mode() {
-        for (reported, delayed_tick, expected) in [
-            (MarketDataType::Realtime, false, QuoteDataType::Live),
-            (MarketDataType::Frozen, false, QuoteDataType::Frozen),
-            (MarketDataType::Delayed, false, QuoteDataType::Delayed),
-            (
-                MarketDataType::DelayedFrozen,
-                false,
-                QuoteDataType::DelayedFrozen,
-            ),
-            (MarketDataType::Realtime, true, QuoteDataType::Delayed),
-            (MarketDataType::Frozen, true, QuoteDataType::DelayedFrozen),
-        ] {
-            let mut state = quote_state();
-            state.apply(TickTypes::MarketDataType(reported), 1);
-            let tick = if delayed_tick {
-                TickType::DelayedLast
-            } else {
-                TickType::Last
-            };
-            state.apply(price_tick(tick, 650.0), 2);
-            assert_eq!(state.quote().unwrap().data_type, expected);
-        }
-    }
-
-    #[test]
-    fn delayed_ticks_publish_before_the_mode_report() {
-        let mut state = quote_state();
-        assert!(state.apply(price_tick(TickType::DelayedAsk, 650.3), 5));
-        let quote = state.quote().expect("delayed quote");
-        assert_eq!(quote.data_type, QuoteDataType::Delayed);
-        assert_eq!(quote.ask, Some(650.3));
-    }
-
-    #[test]
-    fn stock_quote_maps_every_price_field_and_clears_a_missing_side() {
-        let mut state = quote_state();
-        state.apply(TickTypes::MarketDataType(MarketDataType::Realtime), 1);
-        state.apply(price_tick(TickType::Bid, 650.2), 2);
-        state.apply(price_tick(TickType::Ask, 650.25), 3);
-        state.apply(price_tick(TickType::Last, 650.22), 4);
-        state.apply(price_tick(TickType::Close, 648.9), 5);
-        state.apply(
-            TickTypes::String(ibapi::market_data::realtime::TickString {
-                tick_type: TickType::LastTimestamp,
-                value: "1784912401".to_string(),
-            }),
-            6,
-        );
-        let quote = state.quote().unwrap();
-        assert_eq!(
-            (quote.bid, quote.ask, quote.last, quote.previous_close),
-            (Some(650.2), Some(650.25), Some(650.22), Some(648.9))
-        );
-        assert_eq!(quote.last_trade_at_ms, Some(1_784_912_401_000));
-
-        assert!(state.apply(price_tick(TickType::Bid, -1.0), 7));
-        assert_eq!(state.quote().unwrap().bid, None);
-        assert!(!state.apply(price_tick(TickType::Last, 0.0), 8));
-        assert_eq!(state.quote().unwrap().last, Some(650.22));
-    }
-
-    #[test]
-    fn size_and_repeated_ticks_do_not_refresh_the_quote_age() {
-        let mut state = quote_state();
-        state.apply(TickTypes::MarketDataType(MarketDataType::Realtime), 1);
-        state.apply(price_tick(TickType::Bid, 650.2), 2);
-        assert!(!state.apply(
-            TickTypes::Size(ibapi::market_data::realtime::TickSize {
-                tick_type: TickType::BidSize,
-                size: 300.0,
-            }),
-            3,
-        ));
-        assert!(!state.apply(price_tick(TickType::Bid, 650.2), 4));
-        assert_eq!(state.quote().unwrap().updated_at_ms, 2);
-        assert!(state.apply(
-            TickTypes::PriceSize(ibapi::market_data::realtime::TickPriceSize {
-                price_tick_type: TickType::Bid,
-                price: 650.21,
-                size_tick_type: TickType::BidSize,
-                size: 100.0,
-                ..Default::default()
-            }),
-            5,
-        ));
-        assert_eq!(state.quote().unwrap().updated_at_ms, 5);
-    }
-
-    #[tokio::test]
-    async fn stock_quote_stream_yields_only_changed_quotes() {
-        let mut state = quote_state();
-        let mut ticks = stream::iter(vec![
-            data(TickTypes::MarketDataType(MarketDataType::Realtime)),
-            data(price_tick(TickType::Bid, 650.2)),
-            data(price_tick(TickType::Bid, 650.2)),
-            Ok(SubscriptionItem::Notice(ibapi::Notice {
-                code: 2104,
-                message: "Market data farm connection is OK".to_string(),
-                error_time: None,
-                advanced_order_reject_json: String::new(),
-            })),
-            data(price_tick(TickType::Ask, 650.25)),
-            Err(ibapi::Error::Notice(ibapi::Notice {
-                code: 200,
-                message: "No security definition has been found".to_string(),
-                error_time: None,
-                advanced_order_reject_json: String::new(),
-            })),
-        ]);
-        let mut clock = 0;
-        let mut now = || {
-            clock += 1;
-            clock
-        };
-
-        let StockQuoteWait::Quote(first) = next_stock_quote(
-            &mut ticks,
-            stream::pending(),
-            &mut state,
-            &mut now,
-            Duration::from_secs(60),
-        )
-        .await
-        else {
-            panic!("expected the first quote");
-        };
-        assert_eq!((first.bid, first.ask), (Some(650.2), None));
-        let StockQuoteWait::Quote(second) = next_stock_quote(
-            &mut ticks,
-            stream::pending(),
-            &mut state,
-            &mut now,
-            Duration::from_secs(60),
-        )
-        .await
-        else {
-            panic!("expected the second quote");
-        };
-        assert_eq!(second.ask, Some(650.25));
-        assert!(matches!(
-            next_stock_quote(
-                &mut ticks,
-                stream::pending(),
-                &mut state,
-                &mut now,
-                Duration::from_secs(60),
-            )
-            .await,
-            StockQuoteWait::Failed(GatewayError::Contract(_))
-        ));
-        assert!(matches!(
-            next_stock_quote(
-                &mut ticks,
-                stream::pending(),
-                &mut state,
-                &mut now,
-                Duration::from_secs(60),
-            )
-            .await,
-            StockQuoteWait::Ended
-        ));
-    }
-
-    fn notice(code: i32) -> ibapi::Notice {
-        ibapi::Notice {
-            code,
-            message: format!("notice {code}"),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn lost_market_data_connectivity_ends_the_quote_stream() {
-        for code in QUOTE_CONNECTIVITY_LOSS_CODES {
-            let mut state = quote_state();
-            let mut ticks = stream::iter(vec![
-                data(TickTypes::MarketDataType(MarketDataType::Realtime)),
-                data(price_tick(TickType::Bid, 650.2)),
-            ])
-            .chain(stream::pending());
-            let (notices, receiver) = futures::channel::mpsc::unbounded();
-            let mut receiver = receiver;
-            let first = next_stock_quote(
-                &mut ticks,
-                &mut receiver,
-                &mut state,
-                || 1,
-                Duration::from_secs(60),
-            )
-            .await;
-            assert!(matches!(first, StockQuoteWait::Quote(_)));
-            // Farm status notices are informational; connectivity loss is not.
-            notices.unbounded_send(notice(2104)).unwrap();
-            notices.unbounded_send(notice(code)).unwrap();
-            let second = next_stock_quote(
-                &mut ticks,
-                &mut receiver,
-                &mut state,
-                || 2,
-                Duration::from_secs(60),
-            )
-            .await;
-            assert!(
-                matches!(second, StockQuoteWait::Failed(GatewayError::Unavailable(_))),
-                "code {code}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn silent_live_quotes_are_resubscribed_but_other_modes_may_rest() {
-        let mut state = quote_state();
-        let mut ticks = stream::iter(vec![
-            data(TickTypes::MarketDataType(MarketDataType::Realtime)),
-            data(price_tick(TickType::Bid, 650.2)),
-        ])
-        .chain(stream::pending());
-        let idle = Duration::from_millis(20);
-        let first = next_stock_quote(&mut ticks, stream::pending(), &mut state, || 1, idle).await;
-        assert!(matches!(first, StockQuoteWait::Quote(_)));
-        let silent = next_stock_quote(&mut ticks, stream::pending(), &mut state, || 2, idle).await;
-        assert!(matches!(silent, StockQuoteWait::Idle));
-
-        // A closed market's frozen quote legitimately stays quiet.
-        let mut state = quote_state();
-        let mut ticks = stream::iter(vec![
-            data(TickTypes::MarketDataType(MarketDataType::Frozen)),
-            data(price_tick(TickType::Last, 650.0)),
-        ])
-        .chain(stream::pending());
-        let first = next_stock_quote(&mut ticks, stream::pending(), &mut state, || 1, idle).await;
-        assert!(matches!(first, StockQuoteWait::Quote(_)));
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                next_stock_quote(&mut ticks, stream::pending(), &mut state, || 2, idle),
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    /// Unrouted farm-status notice every `period`, forever.
-    fn farm_notices_every(period: Duration) -> futures::stream::BoxStream<'static, ibapi::Notice> {
-        stream::unfold((), move |()| async move {
-            tokio::time::sleep(period).await;
-            Some((notice(2104), ()))
-        })
-        .boxed()
-    }
-
-    #[tokio::test]
-    async fn connection_notices_do_not_keep_a_silent_live_line_alive() {
-        let mut state = quote_state();
-        let mut ticks = stream::iter(vec![
-            data(TickTypes::MarketDataType(MarketDataType::Realtime)),
-            data(price_tick(TickType::Bid, 650.2)),
-        ])
-        .chain(stream::pending());
-        let idle = Duration::from_millis(200);
-        let first = next_stock_quote(&mut ticks, stream::pending(), &mut state, || 1, idle).await;
-        assert!(matches!(first, StockQuoteWait::Quote(_)));
-
-        // Farm-status notices arrive twice per idle window; the line itself
-        // says nothing, so the wait must still end as idle.
-        let started = tokio::time::Instant::now();
-        let silent = tokio::time::timeout(
-            Duration::from_secs(5),
-            next_stock_quote(
-                &mut ticks,
-                farm_notices_every(idle / 2),
-                &mut state,
-                || 2,
-                idle,
-            ),
-        )
-        .await
-        .expect("notices must not extend the idle deadline");
-        assert!(matches!(silent, StockQuoteWait::Idle));
-        let elapsed = started.elapsed();
-        assert!(elapsed >= idle, "idle after {elapsed:?}");
-        assert!(elapsed < idle * 4, "idle after {elapsed:?}");
-    }
-
-    #[tokio::test]
-    async fn the_lines_own_unchanged_ticks_keep_it_alive() {
-        let mut state = quote_state();
-        let idle = Duration::from_millis(200);
-        let repeats = stream::unfold(0_u32, move |sent| async move {
-            if sent > 0 {
-                tokio::time::sleep(idle / 2).await;
-            }
-            // The same bid again changes nothing, but it proves the line is up.
-            Some((data(price_tick(TickType::Bid, 650.2)), sent + 1))
-        });
-        let mut ticks = stream::iter(vec![data(TickTypes::MarketDataType(
-            MarketDataType::Realtime,
-        ))])
-        .chain(repeats)
-        .boxed();
-        let first = next_stock_quote(&mut ticks, stream::pending(), &mut state, || 1, idle).await;
-        assert!(matches!(first, StockQuoteWait::Quote(_)));
-        assert!(
-            tokio::time::timeout(
-                idle * 4,
-                next_stock_quote(
-                    &mut ticks,
-                    farm_notices_every(idle / 2),
-                    &mut state,
-                    || 2,
-                    idle
-                ),
-            )
-            .await
-            .is_err(),
-            "a line that keeps ticking is not idle"
-        );
-    }
-
-    /// Scripted market-data lines: each resubscribe opens the next one.
-    struct FakeQuoteLine {
-        ticks: futures::stream::BoxStream<'static, TickItem>,
-        next_lines: std::collections::VecDeque<Result<Vec<TickItem>, GatewayError>>,
-        resubscribes: usize,
-        /// How long a resubscribe takes between cancelling and reopening.
-        resubscribe_delay: Duration,
-        /// False while the old line is cancelled and the new one not open:
-        /// a resubscribe dropped mid-way leaves it false.
-        line_open: bool,
-    }
-
-    impl FakeQuoteLine {
-        fn new(first: Vec<TickItem>, next_lines: Vec<Result<Vec<TickItem>, GatewayError>>) -> Self {
-            Self {
-                ticks: stream::iter(first).chain(stream::pending()).boxed(),
-                next_lines: next_lines.into(),
-                resubscribes: 0,
-                resubscribe_delay: Duration::ZERO,
-                line_open: true,
-            }
-        }
-    }
-
-    impl StockQuoteLine for FakeQuoteLine {
-        type Ticks = futures::stream::BoxStream<'static, TickItem>;
-
-        fn ticks(&mut self) -> &mut Self::Ticks {
-            &mut self.ticks
-        }
-
-        async fn resubscribe(&mut self) -> Result<(), GatewayError> {
-            self.resubscribes += 1;
-            // The real line cancels the old subscription first.
-            self.line_open = false;
-            tokio::time::sleep(self.resubscribe_delay).await;
-            self.line_open = true;
-            let line = self
-                .next_lines
-                .pop_front()
-                .unwrap_or_else(|| Ok(Vec::new()))?;
-            self.ticks = stream::iter(line).chain(stream::pending()).boxed();
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn an_idle_live_line_is_resubscribed_without_an_outage() {
-        let mut state = quote_state();
-        let mut line = FakeQuoteLine::new(
-            vec![
-                data(TickTypes::MarketDataType(MarketDataType::Realtime)),
-                data(price_tick(TickType::Bid, 650.2)),
-            ],
-            // The replacement line is also quiet at first, then ticks.
-            vec![
-                Ok(Vec::new()),
-                Ok(vec![data(price_tick(TickType::Bid, 650.3))]),
-            ],
-        );
-        let idle = Duration::from_millis(20);
-        let first = next_stock_quote_resubscribing_idle(
-            &mut line,
-            stream::pending(),
-            &mut state,
-            &mut QuoteRules::closed(),
-            || 1,
-            idle,
-        )
-        .await;
-        assert!(matches!(first, Some(Ok(_))));
-
-        // Two idle periods pass; the only thing the stream yields is the next
-        // quote, never an unavailable error the transports would publish.
-        let next = next_stock_quote_resubscribing_idle(
-            &mut line,
-            stream::pending(),
-            &mut state,
-            &mut QuoteRules::closed(),
-            || 2,
-            idle,
-        )
-        .await;
-        let Some(Ok(quote)) = next else {
-            panic!("expected a quote after resubscribing, got {next:?}");
-        };
-        assert_eq!(quote.bid, Some(650.3));
-        assert_eq!(line.resubscribes, 2);
-    }
-
-    #[tokio::test]
-    async fn arriving_tick_rules_never_cut_a_resubscribe_short() {
-        let mut state = quote_state();
-        let mut line = FakeQuoteLine::new(
-            vec![
-                data(TickTypes::MarketDataType(MarketDataType::Realtime)),
-                data(price_tick(TickType::Bid, 650.2)),
-            ],
-            vec![Ok(Vec::new())],
-        );
-        line.resubscribe_delay = Duration::from_millis(150);
-        let (sender, receiver) = tokio::sync::watch::channel(None);
-        let mut rules = QuoteRules::new(receiver);
-        let idle = Duration::from_millis(20);
-        let first = next_stock_quote_resubscribing_idle(
-            &mut line,
-            stream::pending(),
-            &mut state,
-            &mut rules,
-            || 1,
-            idle,
-        )
-        .await;
-        assert!(matches!(first, Some(Ok(_))));
-
-        // The line goes idle at 20 ms and resubscribes until 170 ms; the
-        // rules arrive in the middle of that.
-        let tick_rules = vec![PriceIncrementRule {
-            lower_edge: 0.0,
-            increment: 0.01,
-        }];
-        let sent = tick_rules.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            let _ = sender.send(Some(sent));
-            // Keep the sender until the wait has read the rules.
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        });
-        let next = next_stock_quote_resubscribing_idle(
-            &mut line,
-            stream::pending(),
-            &mut state,
-            &mut rules,
-            || 2,
-            idle,
-        )
-        .await;
-        assert!(line.line_open, "the resubscribe finished");
-        assert_eq!(line.resubscribes, 1);
-        let Some(Ok(quote)) = next else {
-            panic!("expected the quote with its rules, got {next:?}");
-        };
-        assert_eq!(quote.price_increment_rules, tick_rules);
-        assert_eq!(quote.bid, Some(650.2));
-    }
-
-    #[tokio::test]
-    async fn a_failed_idle_resubscribe_is_the_outage() {
-        let mut state = quote_state();
-        let mut line = FakeQuoteLine::new(
-            vec![
-                data(TickTypes::MarketDataType(MarketDataType::Realtime)),
-                data(price_tick(TickType::Bid, 650.2)),
-            ],
-            vec![Err(GatewayError::Unavailable("IB Gateway closed".into()))],
-        );
-        let idle = Duration::from_millis(20);
-        let _ = next_stock_quote_resubscribing_idle(
-            &mut line,
-            stream::pending(),
-            &mut state,
-            &mut QuoteRules::closed(),
-            || 1,
-            idle,
-        )
-        .await;
-        let failed = next_stock_quote_resubscribing_idle(
-            &mut line,
-            stream::pending(),
-            &mut state,
-            &mut QuoteRules::closed(),
-            || 2,
-            idle,
-        )
-        .await;
-        assert!(matches!(failed, Some(Err(GatewayError::Unavailable(_)))));
-    }
-
-    #[tokio::test]
-    async fn connectivity_loss_still_ends_a_resubscribing_stream() {
-        let mut state = quote_state();
-        let mut line = FakeQuoteLine::new(
-            vec![
-                data(TickTypes::MarketDataType(MarketDataType::Realtime)),
-                data(price_tick(TickType::Bid, 650.2)),
-            ],
-            Vec::new(),
-        );
-        let (notices, mut receiver) = futures::channel::mpsc::unbounded();
-        let first = next_stock_quote_resubscribing_idle(
-            &mut line,
-            &mut receiver,
-            &mut state,
-            &mut QuoteRules::closed(),
-            || 1,
-            Duration::from_secs(60),
-        )
-        .await;
-        assert!(matches!(first, Some(Ok(_))));
-        notices.unbounded_send(notice(1100)).unwrap();
-        let lost = next_stock_quote_resubscribing_idle(
-            &mut line,
-            &mut receiver,
-            &mut state,
-            &mut QuoteRules::closed(),
-            || 2,
-            Duration::from_secs(60),
-        )
-        .await;
-        assert!(matches!(lost, Some(Err(GatewayError::Unavailable(_)))));
-        assert_eq!(line.resubscribes, 0);
-    }
-
-    #[test]
-    fn only_input_and_contract_failures_end_a_quote_stream() {
-        assert!(!should_retry_stock_quote(&GatewayError::Input("x".into())));
-        assert!(!should_retry_stock_quote(&GatewayError::Contract(
-            "x".into()
-        )));
-        assert!(should_retry_stock_quote(&GatewayError::Unavailable(
-            "x".into()
-        )));
-        assert!(should_retry_stock_quote(&GatewayError::Provider(
-            "x".into()
-        )));
-        assert!(should_retry_stock_quote(&GatewayError::Configuration(
-            "x".into()
-        )));
-        assert!(matches!(
-            contract_lookup_error("stock contract details", ibapi::Error::Notice(notice(200))),
-            GatewayError::Contract(_)
-        ));
-        assert!(matches!(
-            contract_lookup_error("stock quote stream", ibapi::Error::Notice(notice(10197))),
-            GatewayError::Provider(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn quote_setup_never_holds_the_order_lock() {
-        // A socket that accepts but never completes the TWS handshake keeps
-        // quote setup waiting on its connection for the whole connect timeout.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
-                held.push(socket);
-            }
-        });
-        let gateway =
-            Arc::new(Gateway::new(GatewayConfig::new(vec![address], 1).unwrap()).unwrap());
-        let quote_gateway = Arc::clone(&gateway);
-        let setup = tokio::spawn(async move {
-            quote_gateway
-                .stock_quote_stream(StockQuoteRequest {
-                    symbol: "SPY".to_string(),
-                    conid: None,
-                })
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            !setup.is_finished(),
-            "quote setup should still be connecting"
-        );
-        // An order acquires its mutex within its own deadline meanwhile.
-        let order_lock =
-            tokio::time::timeout(ORDER_OPERATION_LOCK_TIMEOUT, gateway.operation.lock()).await;
-        assert!(order_lock.is_ok());
-        drop(order_lock);
-        setup.abort();
-        server.abort();
-    }
-
-    #[test]
-    fn stock_quote_symbols_are_strict_without_a_conid() {
-        assert_eq!(stock_quote_symbol(" spy ", None).unwrap(), "SPY");
-        assert!(matches!(
-            stock_quote_symbol("BRK B", None),
-            Err(GatewayError::Input(_))
-        ));
-        assert_eq!(
-            stock_quote_symbol("BRK B", Some(72_063_691)).unwrap(),
-            "BRK B"
-        );
-        assert!(matches!(
-            stock_quote_symbol("", Some(1)),
-            Err(GatewayError::Input(_))
-        ));
-        assert!(matches!(
-            stock_quote_symbol("BRK B", Some(0)),
-            Err(GatewayError::Input(_))
-        ));
-    }
-
-    #[test]
-    fn stock_quotes_route_through_smart_and_keep_the_listing() {
-        let mut contract = Contract::stock("AAPL").build();
-        contract.contract_id = 265_598;
-        contract.exchange = "NASDAQ".into();
-        contract.primary_exchange = "NASDAQ".into();
-        let routed = route_stock_quote_contract(contract);
-        assert_eq!(routed.exchange.as_str(), "SMART");
-        assert_eq!(routed.primary_exchange.as_str(), "NASDAQ");
-        assert_eq!(routed.contract_id, 265_598);
-    }
-
-    #[test]
-    fn combined_delayed_price_size_ticks_supply_a_reference_quote() {
-        let mut quote = MarketQuote::default();
-        apply_tick(
-            &mut quote,
-            TickTypes::PriceSize(ibapi::market_data::realtime::TickPriceSize {
-                price_tick_type: TickType::DelayedBid,
-                price: 152.9,
-                size_tick_type: TickType::DelayedBidSize,
-                size: 100.0,
-                ..Default::default()
-            }),
-        );
-        apply_tick(
-            &mut quote,
-            TickTypes::PriceSize(ibapi::market_data::realtime::TickPriceSize {
-                price_tick_type: TickType::DelayedAsk,
-                price: 153.5,
-                size_tick_type: TickType::DelayedAskSize,
-                size: 300.0,
-                ..Default::default()
-            }),
-        );
-
-        assert_eq!(quote.reference_price(), Some(153.2));
-        assert_eq!(quote.bid_size, Some(100.0));
-        assert_eq!(quote.ask_size, Some(300.0));
-        assert!(quote.delayed);
-    }
-
-    #[test]
-    fn delayed_close_supplies_a_closed_market_reference_quote() {
-        let mut quote = MarketQuote::default();
-        apply_tick(
-            &mut quote,
-            TickTypes::Price(ibapi::market_data::realtime::TickPrice {
-                tick_type: TickType::DelayedClose,
-                price: 153.2,
-                ..Default::default()
-            }),
-        );
-
-        assert_eq!(quote.reference_price(), Some(153.2));
-        assert!(quote.delayed);
-    }
-
-    #[test]
-    fn option_volume_size_ticks_are_preserved() {
-        let mut quote = MarketQuote::default();
-        apply_tick(
-            &mut quote,
-            TickTypes::Size(ibapi::market_data::realtime::TickSize {
-                tick_type: TickType::OptionCallVolume,
-                size: 42.0,
-            }),
-        );
-
-        assert_eq!(quote.volume, Some(42.0));
-    }
-
-    #[test]
-    fn delayed_provider_timestamp_is_preserved_and_classified() {
-        let mut quote = MarketQuote::default();
-        apply_tick(
-            &mut quote,
-            TickTypes::String(ibapi::market_data::realtime::TickString {
-                tick_type: TickType::DelayedLastTimestamp,
-                value: "1785748114".to_string(),
-            }),
-        );
-
-        assert_eq!(quote.quote_timestamp_ms, 1_785_748_114_000);
-        assert!(quote.delayed);
-    }
-
-    #[test]
-    fn by_conid_queries_name_the_security_type_ibapi_sends() {
-        // ibapi encodes `security_type` as `sec_type`, defaulting to STK.
-        assert_eq!(Contract::default().security_type, SecurityType::Stock);
-        for (path, query, expected, wire) in [
-            (
-                "option quote",
-                option_quote_query(900_001),
-                SecurityType::Option,
-                "OPT",
-            ),
-            (
-                "option order",
-                option_order_query(900_001),
-                SecurityType::Option,
-                "OPT",
-            ),
-            (
-                "stock by conid",
-                stock_conid_query(265_598),
-                SecurityType::Stock,
-                "STK",
-            ),
-        ] {
-            let query = query.unwrap_or_else(|error| panic!("{path}: {error:?}"));
-            assert_eq!(query.security_type, expected, "{path}");
-            assert_eq!(query.security_type.to_string(), wire, "{path}");
-            assert!(query.contract_id > 0, "{path}");
-        }
-        for conid in [0, -1, i64::from(i32::MAX) + 1] {
-            assert!(matches!(
-                option_quote_query(conid),
-                Err(GatewayError::Input(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn live_option_quote_collection_waits_for_ranking_metadata() {
-        let mut quote = MarketQuote {
-            bid: Some(1.0),
-            ask: Some(1.1),
-            bid_size: Some(10.0),
-            ask_size: Some(12.0),
-            quote_timestamp_ms: 1,
-            ..Default::default()
-        };
-        assert!(!option_quote_collection_complete(&quote));
-
-        quote.volume = Some(100.0);
-        quote.open_interest = Some(200.0);
-        quote.delta = Some(0.5);
-        assert!(option_quote_collection_complete(&quote));
-    }
-
-    #[test]
-    fn delayed_option_quote_collection_does_not_wait_for_trade_metadata() {
-        let quote = MarketQuote {
-            bid: Some(1.0),
-            ask: Some(1.1),
-            bid_size: Some(10.0),
-            ask_size: Some(12.0),
-            delayed: true,
-            quote_timestamp_ms: 1,
-            ..Default::default()
-        };
-
-        assert!(option_quote_collection_complete(&quote));
-    }
-
-    #[test]
-    fn partial_option_subscription_notice_allows_a_nontradable_quote() {
-        let partial = ibapi::Notice {
-            code: 10091,
-            message: "Part of requested market data requires additional subscription".to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        };
-        let rejected = ibapi::Notice {
-            code: 321,
-            message: "Error validating request".to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        };
-
-        let mut quote = MarketQuote::default();
-        assert!(apply_partial_option_notice(&mut quote, &partial));
-        assert!(quote.partial_entitlement);
-
-        let mut rejected_quote = MarketQuote::default();
-        assert!(!apply_partial_option_notice(&mut rejected_quote, &rejected));
-        assert!(!rejected_quote.partial_entitlement);
-    }
-
-    #[test]
-    fn tradable_option_quote_requires_provider_timestamp() {
-        let rules = vec![PriceIncrementRule {
-            lower_edge: 0.0,
-            increment: 0.01,
-        }];
-        let mut quote = MarketQuote {
-            bid: Some(1.0),
-            ask: Some(1.1),
-            ..Default::default()
-        };
-        assert!(!option_quote_can_trade(&quote, &rules));
-
-        quote.quote_timestamp_ms = 1;
-        assert!(option_quote_can_trade(&quote, &rules));
-
-        quote.partial_entitlement = true;
-        assert!(!option_quote_can_trade(&quote, &rules));
-    }
-
-    #[test]
-    fn maximum_option_quote_phase_fits_the_caller_deadline() {
-        let maximum_contracts = MAX_STRIKES_PER_SIDE * 2 * 2;
-        let waves = maximum_contracts.div_ceil(OPTION_QUOTE_CONCURRENCY);
-        // Mode-lock wait, mode switch plus subscribe, and tick collection.
-        let deadlines_per_wave = 3;
-        let maximum_quote_phase = QUOTE_TIMEOUT
-            * u32::try_from(waves * deadlines_per_wave)
-                .expect("bounded option quote waves fit in u32");
-
-        assert!(maximum_quote_phase < OPTION_CHAIN_CALLER_TIMEOUT_FLOOR);
-    }
-
-    #[test]
-    fn order_phase_deadlines_finish_before_caller_deadlines() {
-        // Bracket sends share one submission deadline, so this sum also
-        // bounds a bracket.
-        let internal_budget = ORDER_OPERATION_LOCK_TIMEOUT
-            + ORDER_PREPARATION_TIMEOUT
-            + ORDER_SUBMISSION_TIMEOUT
-            + ORDER_ACKNOWLEDGEMENT_TIMEOUT
-            + ORDER_FOLLOW_UP_TIMEOUT;
-        assert!(internal_budget < ORDER_CALLER_TIMEOUT_FLOOR);
-    }
-
-    #[test]
-    fn terminal_order_statuses_map_to_stable_outcomes() {
-        let filled = order_event_outcome(
-            42,
-            "U1234567",
-            "sunk-test",
-            PlaceOrder::OrderStatus(ibapi::orders::OrderStatus {
-                order_id: 42,
-                status: OrderStatusKind::Filled,
-                filled: 1.0,
-                remaining: 0.0,
-                ..Default::default()
-            }),
-        )
-        .expect("filled outcome");
-        assert!(filled.ok);
-        assert_eq!(filled.status, "filled");
-
-        let rejected = order_event_outcome(
-            42,
-            "U1234567",
-            "sunk-test",
-            PlaceOrder::OrderStatus(ibapi::orders::OrderStatus {
-                order_id: 42,
-                status: OrderStatusKind::Inactive,
-                ..Default::default()
-            }),
-        )
-        .expect("rejected outcome");
-        assert!(!rejected.ok);
-        assert_eq!(rejected.status, "rejected");
-    }
-
-    #[test]
-    fn partial_execution_is_accepted_but_not_reported_as_filled() {
-        let response = order_event_outcome(
-            42,
-            "U1234567",
-            "sunk-test",
-            PlaceOrder::ExecutionData(ibapi::orders::ExecutionData {
-                execution: ibapi::orders::Execution {
-                    order_id: 42,
-                    shares: 1.0,
-                    cumulative_quantity: 1.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        )
-        .expect("execution acknowledgement");
-        assert!(response.ok);
-        assert_eq!(response.status, "accepted");
-    }
-
-    #[test]
-    fn cancelled_partial_fill_is_accepted_but_not_reported_as_rejected() {
-        let response = order_event_outcome(
-            42,
-            "U1234567",
-            "sunk-test",
-            PlaceOrder::OrderStatus(ibapi::orders::OrderStatus {
-                order_id: 42,
-                status: OrderStatusKind::Cancelled,
-                filled: 1.0,
-                remaining: 1.0,
-                ..Default::default()
-            }),
-        )
-        .expect("partial-fill cancellation outcome");
-        assert!(response.ok);
-        assert_eq!(response.status, "accepted");
-    }
-
-    const TAKE_PROFIT_ORDER_ID: &str = "sunk-1b2c3d4e-5f60-4a71-8b92-a3b4c5d6e7f8";
-    const STOP_LOSS_ORDER_ID: &str = "sunk-2c3d4e5f-6071-4b82-9ca3-b4c5d6e7f809";
-
-    fn bracket_request() -> OrderRequest {
-        OrderRequest {
-            quantity: Some(10.0),
-            limit_price: Some(650.25),
-            time_in_force: "gtc".to_string(),
-            protection: Some(OrderProtection {
-                take_profit: Some(ProtectionLegRequest {
-                    price: 700.0,
-                    customer_order_id: TAKE_PROFIT_ORDER_ID.to_string(),
-                }),
-                stop_loss: Some(ProtectionLegRequest {
-                    price: 620.0,
-                    customer_order_id: STOP_LOSS_ORDER_ID.to_string(),
-                }),
-            }),
-            ..order_request()
-        }
-    }
-
-    fn penny_rules() -> Vec<PriceIncrementRule> {
-        vec![PriceIncrementRule {
-            lower_edge: 0.0,
-            increment: 0.01,
-        }]
-    }
-
-    fn aligned_bracket(request: &OrderRequest) -> Vec<AlignedProtectionLeg> {
-        align_protection(
-            request,
-            request.protection.as_ref().expect("protection"),
-            &penny_rules(),
-        )
-        .expect("aligned protection")
-    }
-
-    #[test]
-    fn protection_contract_round_trips_camel_case_fields() {
-        let value = serde_json::to_value(bracket_request()).expect("serialize");
-        assert_eq!(
-            value["protection"],
-            serde_json::json!({
-                "takeProfit": { "price": 700.0, "customerOrderId": TAKE_PROFIT_ORDER_ID },
-                "stopLoss": { "price": 620.0, "customerOrderId": STOP_LOSS_ORDER_ID },
-            })
-        );
-        let parsed: OrderRequest = serde_json::from_value(value).expect("parse");
-        assert_eq!(parsed.protection, bracket_request().protection);
-        let plain = serde_json::to_value(order_request()).expect("serialize");
-        assert_eq!(plain.get("protection"), None);
-    }
-
-    #[test]
-    fn bracket_children_work_outside_rth_when_the_parent_does() {
-        let mut request = bracket_request();
-        request.outside_rth = true;
-        let plan = build_bracket(&request, "U1234567", 100, &aligned_bracket(&request));
-        assert_eq!(plan.orders.len(), 3);
-        for BracketOrder { order_id, order } in &plan.orders {
-            assert!(order.outside_rth, "outsideRth of {order_id}");
-        }
-        // The stop loss keeps IBKR's default trigger method.
-        assert_eq!(
-            plan.orders[2].order.trigger_method,
-            Order::default().trigger_method
-        );
-
-        let request = bracket_request();
-        let plan = build_bracket(&request, "U1234567", 100, &aligned_bracket(&request));
-        for BracketOrder { order_id, order } in &plan.orders {
-            assert!(!order.outside_rth, "outsideRth of {order_id}");
-        }
-    }
-
-    #[test]
-    fn bracket_follows_the_tws_sample_order_layout() {
-        let request = bracket_request();
-        validate_order_request(&request).expect("valid bracket");
-        let plan = build_bracket(&request, "U1234567", 100, &aligned_bracket(&request));
-        let [parent, take_profit, stop_loss] = plan.orders.as_slice() else {
-            panic!("expected three bracket orders");
-        };
-
-        assert_eq!(parent.order_id, 100);
-        assert_eq!(parent.order.action, Action::Buy);
-        assert_eq!(parent.order.order_type, "LMT");
-        assert_eq!(parent.order.limit_price, Some(650.25));
-        assert_eq!(parent.order.total_quantity, 10.0);
-        assert_eq!(parent.order.cash_qty, None);
-        assert_eq!(parent.order.parent_id, 0);
-        assert_eq!(parent.order.order_ref, CUSTOMER_ORDER_ID);
-        assert!(!parent.order.transmit);
-
-        assert_eq!(take_profit.order_id, 101);
-        assert_eq!(take_profit.order.action, Action::Sell);
-        assert_eq!(take_profit.order.order_type, "LMT");
-        assert_eq!(take_profit.order.limit_price, Some(700.0));
-        assert_eq!(take_profit.order.aux_price, None);
-        assert_eq!(take_profit.order.total_quantity, 10.0);
-        assert_eq!(take_profit.order.parent_id, 100);
-        assert_eq!(take_profit.order.order_ref, TAKE_PROFIT_ORDER_ID);
-        assert!(!take_profit.order.transmit);
-
-        assert_eq!(stop_loss.order_id, 102);
-        assert_eq!(stop_loss.order.action, Action::Sell);
-        assert_eq!(stop_loss.order.order_type, "STP");
-        assert_eq!(stop_loss.order.aux_price, Some(620.0));
-        assert_eq!(stop_loss.order.limit_price, None);
-        assert_eq!(stop_loss.order.total_quantity, 10.0);
-        assert_eq!(stop_loss.order.parent_id, 100);
-        assert_eq!(stop_loss.order.order_ref, STOP_LOSS_ORDER_ID);
-        assert!(stop_loss.order.transmit);
-
-        for child in [take_profit, stop_loss] {
-            assert_eq!(child.order.tif, TimeInForce::GoodTilCanceled);
-            assert_eq!(child.order.oca_group, format!("oca-{CUSTOMER_ORDER_ID}"));
-            assert_eq!(child.order.oca_type, OcaType::ReduceWithBlock);
-            assert_eq!(child.order.account, "U1234567");
-            assert!(!child.order.override_percentage_constraints);
-        }
-        assert_eq!(parent.order.oca_group, "");
-    }
-
-    #[test]
-    fn single_child_bracket_transmits_on_its_only_child() {
-        let mut request = bracket_request();
-        request.side = "sell".to_string();
-        request.order_type = "market".to_string();
-        request.limit_price = None;
-        request.market_slippage_bps = None;
-        request.protection = Some(OrderProtection {
-            take_profit: None,
-            stop_loss: Some(ProtectionLegRequest {
-                price: 680.0,
-                customer_order_id: STOP_LOSS_ORDER_ID.to_string(),
-            }),
-        });
-        validate_order_request(&request).expect("valid short stop");
-        let plan = build_bracket(&request, "U1234567", 7, &aligned_bracket(&request));
-        assert_eq!(plan.orders.len(), 2);
-        assert_eq!(plan.orders[0].order.order_type, "MKT");
-        assert!(!plan.orders[0].order.transmit);
-        assert_eq!(plan.orders[1].order_id, 8);
-        assert_eq!(plan.orders[1].order.action, Action::Buy);
-        assert_eq!(plan.orders[1].order.order_type, "STP");
-        assert_eq!(plan.orders[1].order.parent_id, 7);
-        assert!(plan.orders[1].order.transmit);
-    }
-
-    #[test]
-    fn unsupported_protection_fails_before_submission() {
-        let unsupported = |mutate: &dyn Fn(&mut OrderRequest)| {
-            let mut request = bracket_request();
-            mutate(&mut request);
-            match validate_order_request(&request) {
-                Err(GatewayError::Input(message)) => message,
-                other => panic!("expected input error, got {other:?}"),
-            }
-        };
-        assert!(
-            unsupported(&|request| request.quantity = None).contains("unsupported IBKR protection")
-        );
-        assert!(unsupported(&|request| request.quantity = Some(2.5)).contains("whole"));
-        assert!(unsupported(&|request| request.time_in_force = "ioc".to_string()).contains("IOC"));
-        assert!(
-            unsupported(&|request| {
-                request.order_type = "stop_market".to_string();
-                request.limit_price = None;
-                request.stop_price = Some(640.0);
-                request.market_slippage_bps = None;
-            })
-            .contains("market or limit")
-        );
-        assert!(
-            unsupported(&|request| request.protection = Some(OrderProtection {
-                take_profit: None,
-                stop_loss: None,
-            }))
-            .contains("take profit or a stop loss")
-        );
-        assert!(
-            unsupported(&|request| {
-                if let Some(leg) = request
-                    .protection
-                    .as_mut()
-                    .and_then(|p| p.stop_loss.as_mut())
-                {
-                    leg.customer_order_id = CUSTOMER_ORDER_ID.to_string();
-                }
-            })
-            .contains("own customerOrderId")
-        );
-        assert!(
-            unsupported(&|request| {
-                if let Some(leg) = request
-                    .protection
-                    .as_mut()
-                    .and_then(|p| p.stop_loss.as_mut())
-                {
-                    leg.price = 660.0;
-                }
-            })
-            .contains("behind the limit")
-        );
-        assert!(
-            unsupported(&|request| {
-                if let Some(leg) = request
-                    .protection
-                    .as_mut()
-                    .and_then(|p| p.take_profit.as_mut())
-                {
-                    leg.price = 600.0;
-                }
-            })
-            .contains("above stop loss")
-        );
-        assert!(unsupported(&|request| request.reduce_only = true).contains("reduce-only"));
-        assert!(
-            unsupported(&|request| {
-                if let Some(leg) = request
-                    .protection
-                    .as_mut()
-                    .and_then(|p| p.take_profit.as_mut())
-                {
-                    leg.customer_order_id = "sunk-not-a-uuid".to_string();
-                }
-            })
-            .contains("customerOrderId")
-        );
-    }
-
-    #[test]
-    fn protection_prices_round_toward_the_entry() {
-        let mut request = bracket_request();
-        request.protection = Some(OrderProtection {
-            take_profit: Some(ProtectionLegRequest {
-                price: 700.006,
-                customer_order_id: TAKE_PROFIT_ORDER_ID.to_string(),
-            }),
-            stop_loss: Some(ProtectionLegRequest {
-                price: 620.004,
-                customer_order_id: STOP_LOSS_ORDER_ID.to_string(),
-            }),
-        });
-        let legs = aligned_bracket(&request);
-        assert_eq!(legs[0].price, 700.0);
-        assert_eq!(legs[1].price, 620.01);
-
-        request.side = "sell".to_string();
-        request.limit_price = Some(650.0);
-        request.protection = Some(OrderProtection {
-            take_profit: Some(ProtectionLegRequest {
-                price: 600.004,
-                customer_order_id: TAKE_PROFIT_ORDER_ID.to_string(),
-            }),
-            stop_loss: Some(ProtectionLegRequest {
-                price: 680.006,
-                customer_order_id: STOP_LOSS_ORDER_ID.to_string(),
-            }),
-        });
-        let legs = aligned_bracket(&request);
-        assert_eq!(legs[0].price, 600.01);
-        assert_eq!(legs[1].price, 680.0);
-        assert_eq!(align_price(0.004, &penny_rules(), false).ok(), None);
-    }
-
-    fn child_status(order_id: i32, status: OrderStatusKind) -> BracketEvent {
-        BracketEvent::Data(Box::new(PlaceOrder::OrderStatus(
-            ibapi::orders::OrderStatus {
-                order_id,
-                status,
-                ..Default::default()
-            },
-        )))
-    }
-
-    fn parent_filled() -> BracketEvent {
-        BracketEvent::Data(Box::new(PlaceOrder::OrderStatus(
-            ibapi::orders::OrderStatus {
-                order_id: 100,
-                status: OrderStatusKind::Filled,
-                filled: 10.0,
-                remaining: 0.0,
-                ..Default::default()
-            },
-        )))
-    }
-
-    fn tracker() -> BracketTracker {
-        let request = bracket_request();
-        let plan = build_bracket(&request, "U1234567", 100, &aligned_bracket(&request));
-        BracketTracker::new("U1234567", &plan)
-    }
-
-    #[test]
-    fn filled_parent_with_working_children_is_attached() {
-        let mut tracker = tracker();
-        assert!(
-            tracker
-                .apply(1, child_status(101, OrderStatusKind::PreSubmitted))
-                .is_none()
-        );
-        assert!(tracker.apply(0, parent_filled()).is_none());
-        let response = tracker
-            .apply(2, child_status(102, OrderStatusKind::PreSubmitted))
-            .expect("complete bracket");
-        assert!(response.ok);
-        assert_eq!(response.status, "filled");
-        assert_eq!(
-            response.customer_order_id.as_deref(),
-            Some(CUSTOMER_ORDER_ID)
-        );
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.status, ProtectionStatus::Attached);
-        assert_eq!(protection.legs.len(), 2);
-        assert_eq!(protection.legs[0].kind, ProtectionLegKind::TakeProfit);
-        assert_eq!(protection.legs[0].order_id.as_deref(), Some("101"));
-        assert_eq!(protection.legs[0].customer_order_id, TAKE_PROFIT_ORDER_ID);
-        assert_eq!(protection.legs[1].customer_order_id, STOP_LOSS_ORDER_ID);
-    }
-
-    #[test]
-    fn resting_parent_holds_children_pending() {
-        let mut tracker = tracker();
-        tracker.apply(0, child_status(100, OrderStatusKind::Submitted));
-        tracker.apply(1, child_status(101, OrderStatusKind::PreSubmitted));
-        let response = tracker
-            .apply(2, child_status(102, OrderStatusKind::PreSubmitted))
-            .expect("complete bracket");
-        assert_eq!(response.status, "resting");
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.status, ProtectionStatus::Pending);
-        assert!(protection.message.contains("until the order fills"));
-    }
-
-    #[test]
-    fn filled_parent_with_a_rejected_child_reports_partial_acceptance() {
-        let mut tracker = tracker();
-        tracker.apply(0, parent_filled());
-        tracker.apply(1, child_status(101, OrderStatusKind::Submitted));
-        let response = tracker
-            .apply(
-                2,
-                BracketEvent::Rejected("Order rejected - stop price invalid".to_string()),
-            )
-            .expect("complete bracket");
-        assert!(response.ok, "the parent filled");
-        assert_eq!(response.status, "filled");
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.status, ProtectionStatus::Rejected);
-        assert_eq!(protection.legs[0].status, ProtectionStatus::Attached);
-        assert_eq!(protection.legs[1].status, ProtectionStatus::Rejected);
-        assert!(protection.message.contains("rejected the stop loss at 620"));
-        assert!(protection.message.contains("stop price invalid"));
-        assert!(protection.message.contains("may be unprotected"));
-    }
-
-    #[test]
-    fn silent_child_is_unknown_when_the_deadline_passes() {
-        let mut tracker = tracker();
-        tracker.apply(0, parent_filled());
-        tracker.apply(1, child_status(101, OrderStatusKind::Submitted));
-        let response = tracker.finish();
-        assert!(response.ok);
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.status, ProtectionStatus::Unknown);
-        assert_eq!(protection.legs[1].status, ProtectionStatus::Unknown);
-        assert!(protection.message.contains("did not confirm the stop loss"));
-    }
-
-    #[test]
-    fn pending_submit_child_waits_for_confirmation() {
-        let mut tracker = tracker();
-        tracker.apply(0, parent_filled());
-        tracker.apply(1, child_status(101, OrderStatusKind::Submitted));
-        assert!(
-            tracker
-                .apply(2, child_status(102, OrderStatusKind::PendingSubmit))
-                .is_none(),
-            "PendingSubmit does not settle the bracket"
-        );
-        let response = tracker
-            .apply(2, child_status(102, OrderStatusKind::Inactive))
-            .expect("the later rejection settles it");
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.legs[1].status, ProtectionStatus::Rejected);
-
-        let mut silent = self::tracker();
-        silent.apply(0, parent_filled());
-        silent.apply(1, child_status(101, OrderStatusKind::Submitted));
-        silent.apply(2, child_status(102, OrderStatusKind::PendingSubmit));
-        let protection = silent.finish().protection.expect("protection outcome");
-        assert_eq!(protection.legs[1].status, ProtectionStatus::Unknown);
-    }
-
-    #[test]
-    fn rejected_or_silent_parent_never_reports_protection() {
-        let mut rejected = tracker();
-        let response = rejected
-            .apply(0, BracketEvent::Rejected("insufficient funds".to_string()))
-            .expect("parent rejection ends the bracket");
-        assert!(!response.ok);
-        assert_eq!(response.status, "rejected");
-        assert!(response.protection.is_none());
-
-        let mut cancelled = tracker();
-        let response = cancelled
-            .apply(0, child_status(100, OrderStatusKind::Cancelled))
-            .expect("parent cancellation ends the bracket");
-        assert_eq!(response.status, "rejected");
-        assert!(response.protection.is_none());
-
-        let mut silent = tracker();
-        silent.apply(1, child_status(101, OrderStatusKind::PreSubmitted));
-        let response = silent.finish();
-        assert_eq!(response.status, "indeterminate");
-        assert_eq!(
-            response.customer_order_id.as_deref(),
-            Some(CUSTOMER_ORDER_ID)
-        );
-        assert!(response.protection.is_none());
-    }
-
-    /// IBKR's 399 text for a bracket parent sent outside regular hours.
-    const BRACKET_HELD_UNTIL_OPEN: &str = "Order Message:\nBUY 10 SPY SMART\nWarning: Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern.";
-
-    fn stream_error(
-        code: i32,
-        message: &str,
-    ) -> Result<SubscriptionItem<PlaceOrder>, ibapi::Error> {
-        Err(ibapi::Error::Notice(ibapi::Notice {
-            code,
-            message: message.to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        }))
-    }
-
-    fn listed_order(order_ref: &str, status: OrderStatusKind, completed: &str) -> OrderData {
-        let mut order = OrderData::default();
-        order.order.order_ref = order_ref.to_string();
-        order.order.account = "U1234567".to_string();
-        order.order.total_quantity = 10.0;
-        order.order_state.status = status;
-        order.order_state.completed_status = completed.to_string();
-        order
-    }
-
-    #[test]
-    fn bracket_stream_items_are_classified_by_documented_code() {
-        assert!(matches!(
-            bracket_event(stream_error(399, BRACKET_HELD_UNTIL_OPEN)),
-            BracketEvent::FollowUp(ProviderNote {
-                code: Some(399),
-                ..
-            })
-        ));
-        assert!(matches!(
-            bracket_event(Ok(SubscriptionItem::Notice(ibapi::Notice {
-                code: 2109,
-                message:
-                    "Order Event Warning: Attribute \"Outside Regular Trading Hours\" is ignored"
-                        .to_string(),
-                error_time: None,
-                advanced_order_reject_json: String::new(),
-            }))),
-            BracketEvent::Note(ProviderNote {
-                code: Some(2109),
-                ..
-            })
-        ));
-        assert!(matches!(
-            bracket_event(stream_error(201, "Order rejected - Reason: margin")),
-            BracketEvent::Rejected(message) if message == "[201] Order rejected - Reason: margin"
-        ));
-        assert!(matches!(
-            bracket_event(stream_error(10148, "cannot be cancelled")),
-            BracketEvent::StreamFailed(message) if message.starts_with("[10148]")
-        ));
-    }
-
-    #[test]
-    fn held_parent_is_read_back_and_accepted_with_the_warning() {
-        let mut tracker = tracker();
-        assert!(
-            tracker
-                .apply(0, bracket_event(stream_error(399, BRACKET_HELD_UNTIL_OPEN)))
-                .is_none()
-        );
-        assert!(!tracker.streams_exhausted(), "children are still streaming");
-        assert!(
-            tracker
-                .apply(1, child_status(101, OrderStatusKind::PreSubmitted))
-                .is_none()
-        );
-        assert!(
-            tracker
-                .apply(2, child_status(102, OrderStatusKind::PreSubmitted))
-                .is_none()
-        );
-        assert!(tracker.streams_exhausted());
-
-        let unlisted = ProviderOrders::default();
-        assert!(tracker.apply_provider_orders(&unlisted).is_none());
-        let listed = ProviderOrders {
-            open: vec![listed_order(
-                CUSTOMER_ORDER_ID,
-                OrderStatusKind::PreSubmitted,
-                "",
-            )],
-            completed: Vec::new(),
-        };
-        let response = tracker
-            .apply_provider_orders(&listed)
-            .expect("parent settled from open orders");
-        assert!(response.ok);
-        assert_eq!(response.status, "resting");
-        assert_eq!(
-            response.message,
-            "IBKR order is working (100). IBKR warning 399: Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern."
-        );
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.status, ProtectionStatus::Pending);
-    }
-
-    #[test]
-    fn held_parent_then_cancelled_is_rejected_with_the_reason() {
-        let mut tracker = tracker();
-        tracker.apply(0, bracket_event(stream_error(399, BRACKET_HELD_UNTIL_OPEN)));
-        tracker.apply(1, bracket_event(stream_error(399, BRACKET_HELD_UNTIL_OPEN)));
-        tracker.apply(2, bracket_event(stream_error(399, BRACKET_HELD_UNTIL_OPEN)));
-        assert!(tracker.streams_exhausted());
-        let listed = ProviderOrders {
-            open: Vec::new(),
-            completed: vec![listed_order(
-                CUSTOMER_ORDER_ID,
-                OrderStatusKind::Cancelled,
-                "Cancelled by System",
-            )],
-        };
-        let response = tracker
-            .apply_provider_orders(&listed)
-            .expect("cancelled parent ends the bracket");
-        assert!(!response.ok);
-        assert_eq!(response.status, "rejected");
-        assert!(response.protection.is_none());
-        assert_eq!(
-            response.message,
-            "IBKR order rejected or cancelled (100). IBKR warning 399: Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern. IBKR reason: Cancelled by System."
-        );
-    }
-
-    #[test]
-    fn documented_parent_rejection_code_rejects_the_bracket() {
-        let response = tracker()
-            .apply(
-                0,
-                bracket_event(stream_error(
-                    201,
-                    "Order rejected - Reason:\nYOUR ORDER IS NOT ACCEPTED.",
-                )),
-            )
-            .expect("rejection ends the bracket");
-        assert!(!response.ok);
-        assert_eq!(response.status, "rejected");
-        assert!(
-            response
-                .message
-                .contains("[201] Order rejected - Reason: YOUR ORDER IS NOT ACCEPTED")
-        );
-        assert!(response.protection.is_none());
-    }
-
-    #[test]
-    fn unknown_parent_stream_error_stays_indeterminate() {
-        let mut tracker = tracker();
-        let response = tracker
-            .apply(0, bracket_event(stream_error(10148, "cannot be cancelled")))
-            .expect("unknown error ends the bracket");
-        assert_eq!(response.status, "indeterminate");
-        assert!(
-            response
-                .message
-                .contains("the order event stream failed: [10148] cannot be cancelled")
-        );
-        assert!(!tracker.needs_follow_up());
-    }
-
-    #[test]
-    fn held_parent_without_provider_confirmation_stays_indeterminate() {
-        let mut tracker = tracker();
-        tracker.apply(0, bracket_event(stream_error(399, BRACKET_HELD_UNTIL_OPEN)));
-        assert!(tracker.needs_follow_up());
-        let response = tracker.finish();
-        assert_eq!(response.status, "indeterminate");
-        assert!(response.message.contains(
-            "IBKR sent [399] Your order will not be placed at the exchange until 2026-10-01 09:30:00 US/Eastern but did not confirm the parent order state"
-        ));
-    }
-
-    #[test]
-    fn held_child_is_read_back_from_open_orders() {
-        let mut tracker = tracker();
-        tracker.apply(0, parent_filled());
-        tracker.apply(1, child_status(101, OrderStatusKind::Submitted));
-        assert!(
-            tracker
-                .apply(2, bracket_event(stream_error(399, BRACKET_HELD_UNTIL_OPEN)))
-                .is_none()
-        );
-        assert!(tracker.streams_exhausted());
-        let listed = ProviderOrders {
-            open: vec![listed_order(
-                STOP_LOSS_ORDER_ID,
-                OrderStatusKind::PreSubmitted,
-                "",
-            )],
-            completed: Vec::new(),
-        };
-        let response = tracker
-            .apply_provider_orders(&listed)
-            .expect("child settled from open orders");
-        assert_eq!(response.status, "filled");
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.status, ProtectionStatus::Attached);
-    }
-
-    #[test]
-    fn cancellation_after_a_working_parent_is_read_back_to_a_final_state() {
-        let mut tracker = tracker();
-        tracker.apply(0, child_status(100, OrderStatusKind::Submitted));
-        tracker.apply(1, child_status(101, OrderStatusKind::PreSubmitted));
-        assert!(
-            tracker
-                .apply(
-                    0,
-                    bracket_event(stream_error(202, "Order cancelled - Reason: "))
-                )
-                .is_none(),
-            "a cancelled parent is no longer settled"
-        );
-        assert!(
-            tracker
-                .apply(2, child_status(102, OrderStatusKind::PreSubmitted))
-                .is_none()
-        );
-        assert!(tracker.streams_exhausted());
-        let stale = ProviderOrders {
-            open: vec![listed_order(
-                CUSTOMER_ORDER_ID,
-                OrderStatusKind::Submitted,
-                "",
-            )],
-            completed: Vec::new(),
-        };
-        assert!(
-            tracker.apply_provider_orders(&stale).is_none(),
-            "a working snapshot cannot settle a cancelled order"
-        );
-        let settled = ProviderOrders {
-            open: vec![listed_order(
-                CUSTOMER_ORDER_ID,
-                OrderStatusKind::Submitted,
-                "",
-            )],
-            completed: vec![listed_order(
-                CUSTOMER_ORDER_ID,
-                OrderStatusKind::Cancelled,
-                "Cancelled by Trader",
-            )],
-        };
-        let response = tracker
-            .apply_provider_orders(&settled)
-            .expect("completed state settles the parent");
-        assert!(!response.ok);
-        assert_eq!(response.status, "rejected");
-        assert!(
-            response
-                .message
-                .ends_with("IBKR reason 202: Order cancelled. IBKR reason: Cancelled by Trader.")
-        );
-    }
-
-    #[test]
-    fn a_cancelled_child_is_not_left_attached() {
-        let mut tracker = tracker();
-        tracker.apply(0, parent_filled());
-        tracker.apply(1, child_status(101, OrderStatusKind::Submitted));
-        tracker.apply(2, child_status(102, OrderStatusKind::PreSubmitted));
-        let mut late = tracker;
-        assert!(
-            late.apply(2, bracket_event(stream_error(202, "Order cancelled")))
-                .is_none()
-        );
-        let response = late
-            .apply_provider_orders(&ProviderOrders {
-                open: Vec::new(),
-                completed: vec![listed_order(
-                    STOP_LOSS_ORDER_ID,
-                    OrderStatusKind::Cancelled,
-                    "",
-                )],
-            })
-            .expect("child settled");
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.status, ProtectionStatus::Rejected);
-        assert_eq!(protection.legs[1].status, ProtectionStatus::Rejected);
-    }
-
-    #[test]
-    fn a_child_rejection_reason_is_not_overwritten_by_later_messages() {
-        let mut tracker = tracker();
-        tracker.apply(0, parent_filled());
-        tracker.apply(1, child_status(101, OrderStatusKind::Submitted));
-        tracker.apply(
-            2,
-            bracket_event(stream_error(
-                201,
-                "Order rejected - Reason: stop price invalid",
-            )),
-        );
-        let note = Ok(SubscriptionItem::Notice(ibapi::Notice {
-            code: 2109,
-            message: "Order Event Warning: outside RTH ignored".to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        }));
-        tracker.apply(2, bracket_event(note));
-        tracker.apply(2, BracketEvent::Unexpected("[2100] later".to_string()));
-        let response = tracker.finish();
-        let protection = response.protection.expect("protection outcome");
-        assert!(
-            protection
-                .message
-                .contains("([201] Order rejected - Reason: stop price invalid)"),
-            "{}",
-            protection.message
-        );
-    }
-
-    #[test]
-    fn a_follow_up_child_rejected_without_status_text_shows_no_hold_reason() {
-        let mut tracker = tracker();
-        tracker.apply(0, parent_filled());
-        tracker.apply(1, child_status(101, OrderStatusKind::Submitted));
-        tracker.apply(2, bracket_event(stream_error(399, BRACKET_HELD_UNTIL_OPEN)));
-        let response = tracker
-            .apply_provider_orders(&ProviderOrders {
-                open: Vec::new(),
-                completed: vec![listed_order(
-                    STOP_LOSS_ORDER_ID,
-                    OrderStatusKind::Inactive,
-                    "",
-                )],
-            })
-            .expect("child settled");
-        let protection = response.protection.expect("protection outcome");
-        assert_eq!(protection.status, ProtectionStatus::Rejected);
-        assert!(
-            !protection.message.contains("will not be placed"),
-            "{}",
-            protection.message
-        );
-    }
-
-    #[test]
-    fn ended_streams_stop_the_wait_even_without_a_follow_up() {
-        let mut tracker = tracker();
-        tracker.apply(0, parent_filled());
-        tracker.apply(1, child_status(101, OrderStatusKind::Submitted));
-        assert!(!tracker.streams_exhausted());
-        tracker.apply(2, bracket_event(stream_error(10148, "unknown")));
-        assert!(tracker.streams_exhausted());
-        assert!(!tracker.needs_follow_up());
-        let protection = tracker.finish().protection.expect("protection outcome");
-        assert_eq!(protection.legs[1].status, ProtectionStatus::Unknown);
-    }
-
-    #[test]
-    fn documented_parent_warning_notice_keeps_the_bracket_open() {
-        let mut tracker = tracker();
-        let notice = Ok(SubscriptionItem::Notice(ibapi::Notice {
-            code: 2109,
-            message: "Order Event Warning: Attribute \"Outside Regular Trading Hours\" is ignored based on the order type and destination. PlaceOrder is now being processed.".to_string(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        }));
-        assert!(tracker.apply(0, bracket_event(notice)).is_none());
-        assert!(!tracker.needs_follow_up());
-        tracker.apply(0, child_status(100, OrderStatusKind::Submitted));
-        tracker.apply(1, child_status(101, OrderStatusKind::PreSubmitted));
-        let response = tracker
-            .apply(2, child_status(102, OrderStatusKind::PreSubmitted))
-            .expect("complete bracket");
-        assert!(response.ok);
-        assert_eq!(response.status, "resting");
-        assert!(
-            response.message.contains(
-                "IBKR warning 2109: Attribute \"Outside Regular Trading Hours\" is ignored"
-            )
-        );
-    }
-
-    /// Minimal protobuf field reader for asserting the exact TWS wire frames.
-    mod wire {
-        use std::collections::BTreeMap;
-
-        /// One decoded protobuf field value.
-        #[derive(Clone, Debug, PartialEq)]
-        pub(super) enum Field {
-            Varint(u64),
-            Fixed64(u64),
-            Bytes(Vec<u8>),
-            Fixed32(u32),
-        }
-
-        fn varint(bytes: &[u8], cursor: &mut usize) -> u64 {
-            let mut value = 0_u64;
-            let mut shift = 0;
-            loop {
-                let byte = bytes[*cursor];
-                *cursor += 1;
-                value |= u64::from(byte & 0x7f) << shift;
-                if byte & 0x80 == 0 {
-                    return value;
-                }
-                shift += 7;
-            }
-        }
-
-        /// Decode one message into its fields, keyed by field number.
-        pub(super) fn decode(bytes: &[u8]) -> BTreeMap<u64, Field> {
-            let mut fields = BTreeMap::new();
-            let mut cursor = 0;
-            while cursor < bytes.len() {
-                let key = varint(bytes, &mut cursor);
-                let value = match key & 7 {
-                    0 => Field::Varint(varint(bytes, &mut cursor)),
-                    1 => {
-                        let raw = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
-                        cursor += 8;
-                        Field::Fixed64(raw)
-                    }
-                    2 => {
-                        let len = varint(bytes, &mut cursor) as usize;
-                        let raw = bytes[cursor..cursor + len].to_vec();
-                        cursor += len;
-                        Field::Bytes(raw)
-                    }
-                    5 => {
-                        let raw = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
-                        cursor += 4;
-                        Field::Fixed32(raw)
-                    }
-                    wire_type => panic!("unexpected wire type {wire_type}"),
-                };
-                fields.insert(key >> 3, value);
-            }
-            fields
-        }
-
-        /// Encode a varint field for fake server frames.
-        pub(super) fn encode_varint_field(field: u64, value: u64) -> Vec<u8> {
-            let mut out = vec![(field << 3) as u8];
-            let mut value = value;
-            loop {
-                let byte = (value & 0x7f) as u8;
-                value >>= 7;
-                if value == 0 {
-                    out.push(byte);
-                    return out;
-                }
-                out.push(byte | 0x80);
-            }
-        }
-
-        /// Encode a short string field for fake server frames.
-        pub(super) fn encode_string_field(field: u64, value: &str) -> Vec<u8> {
-            let mut out = vec![((field << 3) | 2) as u8, value.len() as u8];
-            out.extend_from_slice(value.as_bytes());
-            out
-        }
-
-        pub(super) fn string(fields: &BTreeMap<u64, Field>, field: u64) -> Option<String> {
-            match fields.get(&field) {
-                Some(Field::Bytes(raw)) => Some(String::from_utf8(raw.clone()).unwrap()),
-                None => None,
-                other => panic!("field {field} is not a string: {other:?}"),
-            }
-        }
-
-        pub(super) fn int(fields: &BTreeMap<u64, Field>, field: u64) -> Option<u64> {
-            match fields.get(&field) {
-                Some(Field::Varint(value)) => Some(*value),
-                None => None,
-                other => panic!("field {field} is not a varint: {other:?}"),
-            }
-        }
-
-        pub(super) fn double(fields: &BTreeMap<u64, Field>, field: u64) -> Option<f64> {
-            match fields.get(&field) {
-                Some(Field::Fixed64(raw)) => Some(f64::from_bits(*raw)),
-                None => None,
-                other => panic!("field {field} is not a double: {other:?}"),
-            }
-        }
-    }
-
-    /// Serve one TWS API handshake on a loopback socket, then forward every
-    /// frame the client sends (message id prefix included) until it hangs up.
-    async fn fake_tws() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn read_frame(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
-            let len = socket.read_u32().await.ok()? as usize;
-            let mut frame = vec![0; len];
-            socket.read_exact(&mut frame).await.ok()?;
-            Some(frame)
-        }
-        async fn write_frame(socket: &mut tokio::net::TcpStream, frame: &[u8]) {
-            socket
-                .write_u32(frame.len() as u32)
-                .await
-                .expect("write length");
-            socket.write_all(frame).await.expect("write body");
-        }
-        fn protobuf_message(message_id: i32, body: &[u8]) -> Vec<u8> {
-            // Protobuf frames carry the message id offset by 200.
-            let mut frame = (message_id + 200).to_be_bytes().to_vec();
-            frame.extend_from_slice(body);
-            frame
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind fake TWS");
-        let address = listener.local_addr().expect("fake TWS address");
-        let (frames, received) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let mut prefix = [0_u8; 4];
-            socket.read_exact(&mut prefix).await.expect("API prefix");
-            assert_eq!(&prefix, b"API\0");
-            read_frame(&mut socket).await.expect("version frame");
-            write_frame(
-                &mut socket,
-                b"225\x0020260927 09:30:00 America/New_York\x00",
-            )
-            .await;
-            let start_api = read_frame(&mut socket).await.expect("start API frame");
-            assert_eq!(
-                i32::from_be_bytes(start_api[..4].try_into().unwrap()),
-                71 + 200
-            );
-            write_frame(
-                &mut socket,
-                &protobuf_message(9, &wire::encode_varint_field(1, 100)),
-            )
-            .await;
-            write_frame(
-                &mut socket,
-                &protobuf_message(15, &wire::encode_string_field(1, "U1234567")),
-            )
-            .await;
-            while let Some(frame) = read_frame(&mut socket).await {
-                if frames.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
-        (address, received)
-    }
-
-    /// Serve one TWS API handshake on a loopback socket and return every
-    /// protobuf `PlaceOrder` payload the client sends afterwards.
-    async fn fake_tws_place_order_frames(
-        expected_orders: usize,
-    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
-        let (address, mut frames) = fake_tws().await;
-        let server = tokio::spawn(async move {
-            let mut orders = Vec::new();
-            while orders.len() < expected_orders {
-                let frame = frames.recv().await.expect("client frame");
-                if i32::from_be_bytes(frame[..4].try_into().unwrap()) == 3 + 200 {
-                    orders.push(frame[4..].to_vec());
-                }
-            }
-            orders
-        });
-        (address, server)
-    }
-
-    #[tokio::test]
-    async fn bracket_wire_frames_match_the_tws_encoding() {
-        let (address, server) = fake_tws_place_order_frames(3).await;
-        let client = Client::connect(&address.to_string(), 17_654)
-            .await
-            .expect("connect to fake TWS");
-        let request = bracket_request();
-        let plan = build_bracket(&request, "U1234567", 100, &aligned_bracket(&request));
-        let contract = Contract::stock("SPY").build();
-        let _subscriptions = place_bracket_orders(&client, &contract, &plan)
-            .await
-            .expect("bracket sent");
-        let frames = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("fake TWS finished")
-            .expect("fake TWS task");
-
-        // PlaceOrderRequest: 1 order_id, 3 order. Order.proto field numbers:
-        // 2 orderId, 4 parentId, 5 action, 6 totalQuantity, 8 orderType,
-        // 9 lmtPrice, 10 auxPrice, 11 tif, 12 account, 27 ocaGroup,
-        // 28 orderRef, 30 ocaType, 66 transmit.
-        let expected = [
-            (
-                100,
-                None,
-                "BUY",
-                "LMT",
-                Some(650.25),
-                None,
-                "GTC",
-                CUSTOMER_ORDER_ID,
-                None,
-                None,
-                None,
-            ),
-            (
-                101,
-                Some(100),
-                "SELL",
-                "LMT",
-                Some(700.0),
-                None,
-                "GTC",
-                TAKE_PROFIT_ORDER_ID,
-                Some(format!("oca-{CUSTOMER_ORDER_ID}")),
-                Some(2),
-                None,
-            ),
-            (
-                102,
-                Some(100),
-                "SELL",
-                "STP",
-                None,
-                Some(620.0),
-                "GTC",
-                STOP_LOSS_ORDER_ID,
-                Some(format!("oca-{CUSTOMER_ORDER_ID}")),
-                Some(2),
-                Some(1),
-            ),
-        ];
-        assert_eq!(frames.len(), expected.len());
-        for (
-            frame,
-            (
-                order_id,
-                parent_id,
-                action,
-                order_type,
-                limit,
-                aux,
-                tif,
-                order_ref,
-                oca_group,
-                oca_type,
-                transmit,
-            ),
-        ) in frames.iter().zip(expected)
-        {
-            let request = wire::decode(frame);
-            assert_eq!(wire::int(&request, 1), Some(order_id));
-            let Some(wire::Field::Bytes(order)) = request.get(&3) else {
-                panic!("PlaceOrderRequest carries no order");
-            };
-            let order = wire::decode(order);
-            assert_eq!(wire::int(&order, 4), parent_id, "parentId of {order_id}");
-            assert_eq!(wire::string(&order, 5).as_deref(), Some(action));
-            assert_eq!(wire::string(&order, 6).as_deref(), Some("10"));
-            assert_eq!(wire::string(&order, 8).as_deref(), Some(order_type));
-            assert_eq!(wire::double(&order, 9), limit, "lmtPrice of {order_id}");
-            assert_eq!(wire::double(&order, 10), aux, "auxPrice of {order_id}");
-            assert_eq!(wire::string(&order, 11).as_deref(), Some(tif));
-            assert_eq!(wire::string(&order, 12).as_deref(), Some("U1234567"));
-            assert_eq!(
-                wire::string(&order, 27),
-                oca_group,
-                "ocaGroup of {order_id}"
-            );
-            assert_eq!(wire::string(&order, 28).as_deref(), Some(order_ref));
-            assert_eq!(wire::int(&order, 30), oca_type, "ocaType of {order_id}");
-            // The official clients (EClientUtils.java / client_utils.py) set
-            // `transmit` only when true, so TWS reads an absent field as false.
-            // Only the last child carries it and releases the whole bracket.
-            assert_eq!(wire::int(&order, 66), transmit, "transmit of {order_id}");
-        }
-    }
-
-    #[tokio::test]
-    async fn advanced_order_wire_frames_match_the_tws_encoding() {
-        let mut trailing = typed_request(OrderType::TrailingStopLimit);
-        trailing.side = "sell".to_string();
-        trailing.outside_rth = true;
-        let mut adaptive = typed_request(OrderType::Limit);
-        adaptive.time_in_force = "day".to_string();
-        adaptive.outside_rth = true;
-        adaptive.algo = Some(OrderAlgo {
-            strategy: AlgoStrategy::Adaptive,
-            priority: crate::contract::AdaptivePriority::Normal,
-        });
-        let on_open = typed_request(OrderType::LimitOnOpen);
-        let on_close = typed_request(OrderType::MarketOnClose);
-        let requests = [trailing, adaptive, on_open, on_close];
-        for request in &requests {
-            validate_order_request(request).expect("valid advanced request");
-        }
-        let (address, server) = fake_tws_place_order_frames(requests.len()).await;
-        let client = Client::connect(&address.to_string(), 17_654)
-            .await
-            .expect("connect to fake TWS");
-        let contract = Contract::stock("SPY").build();
-        let mut subscriptions = Vec::new();
-        for (index, request) in requests.iter().enumerate() {
-            let order = build_order(request, "U1234567", CUSTOMER_ORDER_ID);
-            subscriptions.push(
-                client
-                    .place_order(200 + index as i32, &contract, &order)
-                    .await
-                    .expect("order sent"),
-            );
-        }
-        let frames = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("fake TWS finished")
-            .expect("fake TWS task");
-
-        // Order.proto field numbers beyond the bracket test's: 19
-        // outsideRth, 22 trailingPercent, 61 algoStrategy, 62 algoParams
-        // (map entries of 1 key, 2 value), 99 lmtPriceOffset.
-        let orders: Vec<_> = frames
-            .iter()
-            .map(|frame| {
-                let request = wire::decode(frame);
-                let Some(wire::Field::Bytes(order)) = request.get(&3) else {
-                    panic!("PlaceOrderRequest carries no order");
-                };
-                wire::decode(order)
-            })
-            .collect();
-        let [trailing, adaptive, on_open, on_close] = orders.as_slice() else {
-            panic!("four orders");
-        };
-
-        assert_eq!(wire::string(trailing, 5).as_deref(), Some("SELL"));
-        assert_eq!(wire::string(trailing, 8).as_deref(), Some("TRAIL LIMIT"));
-        assert_eq!(wire::double(trailing, 22), Some(2.5));
-        assert_eq!(wire::double(trailing, 99), Some(0.25));
-        assert_eq!(wire::double(trailing, 9), None);
-        assert_eq!(wire::int(trailing, 19), Some(1));
-
-        assert_eq!(wire::string(adaptive, 8).as_deref(), Some("LMT"));
-        assert_eq!(wire::string(adaptive, 11).as_deref(), Some("DAY"));
-        assert_eq!(wire::int(adaptive, 19), Some(1));
-        assert_eq!(wire::string(adaptive, 61).as_deref(), Some("Adaptive"));
-        let Some(wire::Field::Bytes(entry)) = adaptive.get(&62) else {
-            panic!("adaptive order carries no algo parameters");
-        };
-        let entry = wire::decode(entry);
-        assert_eq!(wire::string(&entry, 1).as_deref(), Some("adaptivePriority"));
-        assert_eq!(wire::string(&entry, 2).as_deref(), Some("Normal"));
-
-        assert_eq!(wire::string(on_open, 8).as_deref(), Some("LMT"));
-        assert_eq!(wire::string(on_open, 11).as_deref(), Some("OPG"));
-        assert_eq!(wire::double(on_open, 9), Some(650.25));
-        assert_eq!(wire::int(on_open, 19), None);
-
-        assert_eq!(wire::string(on_close, 8).as_deref(), Some("MOC"));
-        assert_eq!(wire::string(on_close, 11).as_deref(), Some("DAY"));
-        assert_eq!(wire::string(on_close, 61), None);
-        drop(subscriptions);
-    }
-
-    /// Protobuf ids (TWS id + 200) of the market-data frames the tests watch.
-    const REQUEST_MARKET_DATA_FRAME: i32 = 1 + 200;
-    const CANCEL_MARKET_DATA_FRAME: i32 = 2 + 200;
-    const MARKET_DATA_TYPE_FRAME: i32 = 59 + 200;
-
-    /// Next market-data request, cancel or mode switch the client sent.
-    async fn next_market_data_frame(
-        frames: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
-    ) -> (i32, Vec<u8>) {
-        loop {
-            let frame = frames.recv().await.expect("client frame");
-            let id = i32::from_be_bytes(frame[..4].try_into().unwrap());
-            if [
-                REQUEST_MARKET_DATA_FRAME,
-                CANCEL_MARKET_DATA_FRAME,
-                MARKET_DATA_TYPE_FRAME,
-            ]
-            .contains(&id)
-            {
-                return (id, frame[4..].to_vec());
-            }
-        }
-    }
-
-    /// Mode a `reqMarketDataType` frame switches to (TWS numbering).
-    fn switched_mode(body: &[u8]) -> Option<u64> {
-        wire::int(&wire::decode(body), 1)
-    }
-
-    fn mentions(body: &[u8], symbol: &str) -> bool {
-        body.windows(symbol.len())
-            .any(|window| window == symbol.as_bytes())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_market_data_requests_each_send_under_their_own_mode() {
-        let (address, mut frames) = fake_tws().await;
-        let client = Arc::new(
-            Client::connect(&address.to_string(), 17_655)
-                .await
-                .expect("connect to fake TWS"),
-        );
-        let market_data_mode = Arc::new(Mutex::new(()));
-        let requests = 8;
-        let tasks = (0..requests)
-            .map(|index| {
-                let client = Arc::clone(&client);
-                let market_data_mode = Arc::clone(&market_data_mode);
-                tokio::spawn(async move {
-                    // A stock quote line (delayed-frozen) and option quotes
-                    // (delayed) racing on one connection.
-                    let (mode, symbol) = if index % 2 == 0 {
-                        (MarketDataType::DelayedFrozen, "EVENS")
-                    } else {
-                        (MarketDataType::Delayed, "ODDS")
-                    };
-                    let contract = Contract::stock(symbol).build();
-                    let held = lock_market_data_mode(&market_data_mode)
-                        .await
-                        .expect("mode lock");
-                    send_market_data_request(
-                        &client,
-                        &held,
-                        mode,
-                        "test quote",
-                        client.market_data(&contract).subscribe(),
-                    )
-                    .await
-                    .expect("request sent")
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut subscriptions = Vec::new();
-        for task in tasks {
-            subscriptions.push(task.await.expect("request task"));
-        }
-
-        // Every request directly follows its own mode switch: no other
-        // request's switch can land between them.
-        let mut mode = None;
-        let mut sent = 0;
-        while sent < requests {
-            let (id, body) =
-                tokio::time::timeout(Duration::from_secs(5), next_market_data_frame(&mut frames))
-                    .await
-                    .expect("market-data frame");
-            match id {
-                MARKET_DATA_TYPE_FRAME => {
-                    assert_eq!(mode, None, "two mode switches without a request");
-                    mode = switched_mode(&body);
-                }
-                REQUEST_MARKET_DATA_FRAME => {
-                    let expected = if mentions(&body, "EVENS") {
-                        MarketDataType::DelayedFrozen as u64
-                    } else {
-                        assert!(mentions(&body, "ODDS"), "unexpected contract");
-                        MarketDataType::Delayed as u64
-                    };
-                    assert_eq!(mode.take(), Some(expected), "request under another mode");
-                    sent += 1;
-                }
-                _ => {}
-            }
-        }
-        drop(subscriptions);
-    }
-
-    #[tokio::test]
-    async fn an_idle_resubscribe_waits_for_the_mode_before_cancelling_its_line() {
-        let (address, mut frames) = fake_tws().await;
-        let client = Arc::new(
-            Client::connect(&address.to_string(), 17_656)
-                .await
-                .expect("connect to fake TWS"),
-        );
-        let market_data_mode = Arc::new(Mutex::new(()));
-        let contract = Contract::stock("SPY").build();
-        let subscription = {
-            let held = lock_market_data_mode(&market_data_mode)
-                .await
-                .expect("mode lock");
-            subscribe_stock_quote_line(&client, &contract, &held)
-                .await
-                .expect("first line")
-        };
-        for expected in [MARKET_DATA_TYPE_FRAME, REQUEST_MARKET_DATA_FRAME] {
-            assert_eq!(next_market_data_frame(&mut frames).await.0, expected);
-        }
-        let mut line = IbkrStockQuoteLine {
-            client,
-            contract,
-            market_data_mode: Arc::clone(&market_data_mode),
-            subscription,
-        };
-
-        // Another request is between its mode switch and its send.
-        let busy = market_data_mode.lock().await;
-        let resubscribe = tokio::spawn(async move { line.resubscribe().await.map(|()| line) });
-        let early = tokio::time::timeout(
-            Duration::from_millis(300),
-            next_market_data_frame(&mut frames),
-        )
-        .await;
-        assert!(
-            early.is_err(),
-            "the old line was touched while another request held the mode: {early:?}"
-        );
-
-        drop(busy);
-        for expected in [
-            CANCEL_MARKET_DATA_FRAME,
-            MARKET_DATA_TYPE_FRAME,
-            REQUEST_MARKET_DATA_FRAME,
-        ] {
-            let (id, body) =
-                tokio::time::timeout(Duration::from_secs(5), next_market_data_frame(&mut frames))
-                    .await
-                    .expect("resubscribe frame");
-            assert_eq!(id, expected);
-            if id == MARKET_DATA_TYPE_FRAME {
-                assert_eq!(
-                    switched_mode(&body),
-                    Some(MarketDataType::DelayedFrozen as u64)
-                );
-            }
-        }
-        resubscribe
-            .await
-            .expect("resubscribe task")
-            .expect("resubscribed");
-    }
-}

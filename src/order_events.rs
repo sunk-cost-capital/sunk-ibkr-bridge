@@ -37,8 +37,8 @@ use crate::contract::{IbkrExecutionEvent, IbkrOrderEvent, IbkrOrderStatusEvent, 
 use crate::gateway::GatewayError;
 use futures::{Stream, StreamExt};
 use ibapi::orders::{
-    Action, CommissionReport, ExecutionData, ExecutionFilter, ExecutionSide, OcaType, OrderData,
-    OrderStatus, OrderUpdate, Orders,
+    Action, CommissionReport, ExecutionData, ExecutionFilter, ExecutionSide, Executions, OcaType,
+    OrderData, OrderStatus, OrderUpdate, Orders,
 };
 use ibapi::prelude::{Client, SubscriptionItem};
 use std::collections::{HashMap, VecDeque};
@@ -219,6 +219,10 @@ impl OrderEventNormalizer {
             OrderUpdate::OrderStatus(status) => self.observe_status(status),
             OrderUpdate::ExecutionData(execution) => self.observe_execution(execution),
             OrderUpdate::CommissionReport(report) => self.observe_commission(report),
+            // A binding only announces that another client's order now
+            // belongs to this one; its status and fills follow as their own
+            // messages.
+            OrderUpdate::OrderBound(_) => Vec::new(),
         }
     }
 
@@ -445,7 +449,11 @@ impl OrderEventNormalizer {
 /// Bounded details of an open or completed order, or none when its account,
 /// contract or type cannot be sent to the renderer.
 fn order_details(order: &OrderData) -> Option<OrderDetails> {
-    if (order.order_id <= 0 && order.order.perm_id <= 0) || order.contract.contract_id <= 0 {
+    // A what-if check is never placed, so it has no events to describe.
+    if order.order.what_if
+        || (order.order_id <= 0 && order.order.perm_id <= 0)
+        || order.contract.contract_id <= 0
+    {
         return None;
     }
     Some(OrderDetails {
@@ -787,10 +795,36 @@ where
     Ok(())
 }
 
+/// Feed one execution read straight into the normalizer.
+///
+/// `ibapi` delivers this client's executions to the order-update
+/// subscription as well, but another client's fills (another Sunk runtime,
+/// or an order placed in TWS) only to this request. The normalizer drops an
+/// execution it already holds, so seeing one twice is harmless.
+async fn prime_executions<S>(mut executions: S, state: &Mutex<HubState>) -> Result<(), ibapi::Error>
+where
+    S: Stream<Item = Result<SubscriptionItem<Executions>, ibapi::Error>> + Unpin,
+{
+    while let Some(item) = executions.next().await {
+        let update = match item? {
+            SubscriptionItem::Data(Executions::ExecutionData(data)) => {
+                OrderUpdate::ExecutionData(data)
+            }
+            SubscriptionItem::Data(Executions::CommissionReport(report)) => {
+                OrderUpdate::CommissionReport(report)
+            }
+            SubscriptionItem::Notice(_) => continue,
+        };
+        let mut state = lock_state(state);
+        let events = state.normalizer.observe(update);
+        state.publish(events);
+    }
+    Ok(())
+}
+
 /// Read this client's open orders, today's completed orders and today's
 /// executions once, so the hub can replay fills that happened before it
-/// started with their bracket details. Execution replies reach the hub
-/// through the order-update subscription; this read only drains its copy.
+/// started with their bracket details.
 async fn prime_hub(client: Arc<Client>, state: Arc<Mutex<HubState>>) {
     let open = async {
         let orders = client.open_orders().await?;
@@ -807,11 +841,8 @@ async fn prime_hub(client: Arc<Client>, state: Arc<Mutex<HubState>>) {
         tracing::debug!("{error}");
     }
     let executions = async {
-        let mut executions = client.executions(ExecutionFilter::default()).await?;
-        while let Some(item) = executions.next().await {
-            item?;
-        }
-        Ok(())
+        let executions = client.executions(ExecutionFilter::default()).await?;
+        prime_executions(executions, &state).await
     };
     if let Err(error) = bounded_prime("executions", executions).await {
         tracing::debug!("{error}");
@@ -900,5 +931,5 @@ impl OrderEventSubscription {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "sim")]
+pub(crate) mod sim;

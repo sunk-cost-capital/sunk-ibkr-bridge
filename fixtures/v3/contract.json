@@ -20,9 +20,41 @@
     "symbol": "SPY",
     "maxStrikesPerSide": 8
   },
+  "optionChainExpiryRequest": {
+    "version": 3,
+    "symbol": "SPY",
+    "maxStrikesPerSide": 8,
+    "expiry": "2026-07-31"
+  },
   "optionQuoteRequest": {
     "version": 3,
     "conid": 900001
+  },
+  "stockQuoteSnapshotRequest": {
+    "version": 3,
+    "symbol": "SPY",
+    "conid": 756733
+  },
+  "stockQuoteSnapshotResponse": {
+    "version": 3,
+    "quote": {
+      "symbol": "SPY",
+      "conid": 756733,
+      "currency": "USD",
+      "bid": 650.2,
+      "ask": 650.25,
+      "last": 650.22,
+      "previousClose": 648.9,
+      "dataType": "live",
+      "updatedAtMs": 1784912401250,
+      "lastTradeAtMs": 1784912401000,
+      "priceIncrementRules": [
+        {
+          "lowerEdge": 0.0,
+          "increment": 0.01
+        }
+      ]
+    }
   },
   "orderRequest": {
     "version": 3,
@@ -42,6 +74,25 @@
     "postOnly": false,
     "accountRef": "U1234567",
     "customerOrderId": "sunk-0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21"
+  },
+  "orderPreviewRequest": {
+    "version": 3,
+    "connectionId": "connection-1",
+    "provider": "ibkr",
+    "instrument": "SPY",
+    "instrumentKind": "stock",
+    "side": "buy",
+    "sizeUsd": 6501.0,
+    "quantity": 10.0,
+    "orderType": "market",
+    "limitPrice": null,
+    "stopPrice": null,
+    "timeInForce": "day",
+    "reduceOnly": false,
+    "postOnly": false,
+    "accountRef": "U1234567",
+    "customerOrderId": "sunk-5b0c1a2e-8d4f-4e6a-9c3b-7a1d2e3f4a5b",
+    "marketSlippageBps": null
   },
   "bracketOrderRequest": {
     "version": 3,
@@ -396,6 +447,7 @@
     "version": 3,
     "underlyingSymbol": "SPY",
     "underlyingPrice": 650.25,
+    "expirations": ["2026-07-31", "2026-08-21"],
     "contracts": [
       {
         "conid": 900001,
@@ -499,6 +551,21 @@
     "accountRef": "U1234567",
     "orderId": "12345",
     "customerOrderId": "sunk-0f8b6f1e-4c1d-4a53-9a3e-2d7f5c9b8e21"
+  },
+  "orderPreviewResponse": {
+    "version": 3,
+    "accountRef": "U1234567",
+    "commission": 1.0,
+    "minCommission": null,
+    "maxCommission": null,
+    "commissionCurrency": "USD",
+    "initialMarginChange": 1625.25,
+    "initialMarginAfter": 12400.5,
+    "maintenanceMarginChange": 1300.2,
+    "maintenanceMarginAfter": 9920.4,
+    "equityWithLoanAfter": 48750.0,
+    "marginCurrency": "USD",
+    "warning": null
   },
   "bracketOrderResponse": {
     "version": 3,
